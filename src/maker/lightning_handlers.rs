@@ -1837,7 +1837,7 @@ fn settle_swap_out_from_spend<M: Maker>(
                 return Ok(Settlement::Refunded(pending));
             }
             Ok(Some(_)) => {}
-            pending if refund_built && maker.tx_confirmations(&claim)?.is_none() => {
+            pending if maker.tx_confirmations(&claim)?.is_none() => {
                 // Any claim reveals this preimage, so a mined spend that is
                 // none of our refunds settles it too.
                 let mut refund_mined = false;
