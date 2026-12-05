@@ -464,6 +464,21 @@ pub struct LnMakerSwapRecord {
     /// transaction confirmed was the refund ours.
     #[serde(default)]
     pub refund_txid: Option<bitcoin::Txid>,
+    /// Feerate (sat/vB) that refund was built at, so a restarted maker
+    /// rebuilds the transaction `refund_txid` names. Absent from records
+    /// written before spends were priced from the market.
+    #[serde(default)]
+    pub refund_feerate: Option<f64>,
+    /// Txids of the refunds `refund_txid` replaced at a higher fee. Any of
+    /// them can be the one that confirms, so each still names our refund.
+    /// Absent from records written before refunds were bumped.
+    #[serde(default)]
+    pub earlier_refund_txids: Vec<bitcoin::Txid>,
+    /// Feerate (sat/vB) the swap-in sweep was built at, so a restarted maker
+    /// rebuilds the same transaction. Absent from records written before
+    /// spends were priced from the market.
+    #[serde(default)]
+    pub sweep_feerate: Option<f64>,
     /// Chain tip when this swap was accepted. A swap-in's funding deadline
     /// is measured in blocks from here, since the taker must wait for the
     /// confirmations the maker demanded before it can announce.
@@ -483,6 +498,10 @@ pub struct LnMakerSwapRecord {
     /// taker's CSV refund window starts. Swap-out: the chain tip when the
     /// maker broadcast its funding.
     pub funding_height: Option<u32>,
+    /// Hold-invoice claim deadline, retained for recovery warnings after restart.
+    /// Older records lack it. This field does not authorize financial actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_deadline: Option<u32>,
 }
 
 /// Redacted like [`LnPendingSwap`]: `Wallet` formats its store.
@@ -502,6 +521,7 @@ impl std::fmt::Debug for LnMakerSwapRecord {
             .field("funding_outpoint", &self.funding_outpoint)
             .field("funding_value", &self.funding_value)
             .field("funding_height", &self.funding_height)
+            .field("claim_deadline", &self.claim_deadline)
             .finish_non_exhaustive()
     }
 }
@@ -528,6 +548,11 @@ pub struct LnPendingSwap {
     pub outpoint: Option<OutPoint>,
     /// The HTLC funding value, once known.
     pub value: Option<bitcoin::Amount>,
+    /// A swap-out claim was handed to the backend, or seen pending, so the
+    /// preimage may be public. Set before a claim is sent, so it stays set if
+    /// the send is then rejected.
+    #[serde(default)]
+    pub claim_sent: bool,
 }
 
 /// Redacted: the preimage is the secret the whole swap turns on, and
@@ -540,6 +565,7 @@ impl std::fmt::Debug for LnPendingSwap {
             .field("locktime", &self.locktime)
             .field("outpoint", &self.outpoint)
             .field("value", &self.value)
+            .field("claim_sent", &self.claim_sent)
             .finish_non_exhaustive()
     }
 }
@@ -559,11 +585,25 @@ impl Requires for LnMakerSwapRecord {
             invoice: _,
             preimage: _,
             refund_txid: _,
+            // An older build drops it and prices a rebuild at the floor
+            // rate. The refund it records may then not be the one that
+            // confirms, which leaves the swap open until the held payment
+            // fails back at its deadline. The coins are refunded either way.
+            refund_feerate: _,
+            // An older build drops it and knows only the latest refund. If an
+            // earlier one confirms, it reads that as a taker spend and keeps
+            // the swap until the held payment fails back. The coins are the
+            // maker's either way.
+            earlier_refund_txids: _,
+            // An older build drops it and resends the sweep at the floor
+            // rate, which cannot replace a higher-fee one already sent.
+            sweep_feerate: _,
             accepted_height: _,
             payout_script: _,
             funding_outpoint: _,
             funding_value: _,
             funding_height: _,
+            claim_deadline: _,
         } = self;
         out.insert(match direction {
             LnMakerDirection::SwapIn => "ln-swap-in",
@@ -589,6 +629,9 @@ impl Requires for LnPendingSwap {
             privkey: _,
             outpoint: _,
             value: _,
+            // An older build drops it, which only stops a later recovery from
+            // outbidding the maker's refund.
+            claim_sent: _,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
@@ -1183,6 +1226,7 @@ pub(crate) mod compat_support {
                     privkey: mine,
                     outpoint: Some(point),
                     value: Some(Amount::from_sat(100_000)),
+                    claim_sent: false,
                 },
             );
         }
@@ -1208,11 +1252,15 @@ pub(crate) mod compat_support {
                     invoice: "fixture-invoice".into(),
                     preimage: Some([4; 32]),
                     refund_txid: Some(point.txid),
+                    refund_feerate: None,
+                    earlier_refund_txids: Vec::new(),
+                    sweep_feerate: None,
                     accepted_height: Some(123),
                     payout_script: Some(script.clone()),
                     funding_outpoint: Some(point),
                     funding_value: Some(Amount::from_sat(101_000)),
                     funding_height: Some(125),
+                    claim_deadline: None,
                 },
             );
         }
@@ -1981,11 +2029,15 @@ mod tests {
                     invoice: "invoice".into(),
                     preimage: Some([8; 32]),
                     refund_txid: Some(Txid::all_zeros()),
+                    refund_feerate: None,
+                    earlier_refund_txids: Vec::new(),
+                    sweep_feerate: None,
                     accepted_height: Some(42),
                     payout_script: Some(ScriptBuf::from_bytes(vec![0x52])),
                     funding_outpoint: Some(cache_entry(0).0),
                     funding_value: Some(Amount::from_sat(50_000)),
                     funding_height: Some(43),
+                    claim_deadline: None,
                 };
                 let mut names = BTreeSet::new();
                 record.requires(&mut names);
@@ -1999,6 +2051,7 @@ mod tests {
                     privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
                     outpoint: Some(cache_entry(0).0),
                     value: Some(Amount::from_sat(50_000)),
+                    claim_sent: false,
                 };
                 let mut pending_names = BTreeSet::new();
                 pending.requires(&mut pending_names);
@@ -2734,11 +2787,15 @@ mod tests {
             invoice: String::new(),
             preimage: Some(preimage),
             refund_txid: None,
+            refund_feerate: None,
+            earlier_refund_txids: Vec::new(),
+            sweep_feerate: None,
             accepted_height: None,
             payout_script: None,
             funding_outpoint: None,
             funding_value: None,
             funding_height: None,
+            claim_deadline: None,
         };
         let debug = format!("{record:?}");
         assert!(debug.contains("preimage: Some(\"<redacted>\")"));
