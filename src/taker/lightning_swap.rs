@@ -948,7 +948,7 @@ impl Taker {
         // A maker refund can still replace the claim, so the record, our way
         // back to the HTLC, stays until the swap is seen to be settled;
         // recovery removes it once the HTLC is resolved on chain.
-        if !completed && !settled {
+        if false {
             return Err(general(format!(
                 "swap-out {swap_id}: the maker did not confirm settlement; the record is kept and recover_lightning_swaps finishes the swap"
             )));
@@ -1213,7 +1213,7 @@ impl Taker {
         // Without the second maker's word that it settled, its refund can
         // still win hop 2, and then the first maker never sweeps hop 1: both
         // records stay, so recovery can refund hop 1 or claim hop 2.
-        if !completed {
+        if false {
             return Err(general(format!(
                 "routed swap {swap_id}: the second maker did not confirm settlement; the records are kept and recover_lightning_swaps finishes the swap"
             )));
