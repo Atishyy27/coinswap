@@ -1874,7 +1874,6 @@ fn settle_swap_out_from_spend<M: Maker>(
                 }
                 Some(_) => {
                     log::info!("Swap-out {swap_id}: claim pending against our refund");
-                    return Ok(Settlement::ClaimPending);
                 }
                 None => {
                     log::warn!("Swap-out {swap_id}: nothing spends the HTLC, refund on record");
