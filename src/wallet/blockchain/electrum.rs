@@ -2896,7 +2896,7 @@ mod side {
                             let found = name
                                 .to_socket_addrs()
                                 .map(Iterator::collect)
-                                .map_err(|e| format!("cannot look up the server's name: {e}"));
+                                .map_err(|e| format!("cannot look up the server's name {name}: {e}"));
                             LOOKUPS
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
