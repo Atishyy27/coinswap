@@ -4203,9 +4203,6 @@ impl MakerTrait for MakerServer {
         if let Ok(mut wallet) = lock_debug!(self.wallet.write()) {
             if !replaced.is_empty() {
                 wallet.release_swap_locks(key, Some(replaced));
-                for outpoint in replaced {
-                    wallet.retire_output(*outpoint);
-                }
             }
             wallet.release_swap_locks(key, None);
         }
