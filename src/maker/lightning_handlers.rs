@@ -1807,7 +1807,7 @@ fn settle_swap_out_from_spend<M: Maker>(
         let _ = maker.broadcast_transaction(&refund);
     }
     let turn = swap_out_turn(swap_id);
-    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = &turn;
     let preimage = swap
         .htlc
         .extract_preimage(spend_tx)
