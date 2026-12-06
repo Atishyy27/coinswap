@@ -1866,7 +1866,7 @@ fn settle_swap_out_from_spend<M: Maker>(
         }
         match maker.htlc_confirmed_spend(&outpoint, &spk)? {
             Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
-            Some(mined) => return Ok(Settlement::Refunded(mined)),
+            Some(_) => {}
             None => match maker.htlc_pending_spend(&outpoint, &spk)? {
                 Some(pending) if swap.htlc.extract_preimage(&pending).is_none() => {
                     log::warn!("Swap-out {swap_id}: our refund spends the HTLC, not settling");
