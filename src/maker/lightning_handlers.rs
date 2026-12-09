@@ -1751,7 +1751,7 @@ fn send_refund_while_open<M: Maker>(
     if turn.try_lock().is_err() {
         run_test_hook(&REFUND_WAITS_FOR_TURN);
     }
-    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = &turn;
     #[cfg(feature = "integration-test")]
     if SETTLE_BEFORE_REFUND_SEND.swap(false, std::sync::atomic::Ordering::SeqCst) {
         let _ = maker.remove_ln_swap(swap_id);
