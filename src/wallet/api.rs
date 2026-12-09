@@ -656,7 +656,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
-            retired_outputs,
+            retired_outputs: { let _ = retired_outputs; HashSet::new() },
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
