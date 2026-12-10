@@ -1243,15 +1243,6 @@ fn watchdog_finish_sweep<M: Maker>(
                         hold.displace(&output);
                     }
                 }
-            } else if replaces_refund(
-                &recorded_sweep,
-                value,
-                increment,
-                &refund,
-                refund_paid,
-                to_beat,
-            ) {
-                outbid = Some((recorded_sweep, built_at));
             }
             let Some((sweep, rate)) = outbid else {
                 log::warn!(
