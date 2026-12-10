@@ -3,7 +3,7 @@ use std::{
     io::{ErrorKind, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     thread::sleep,
@@ -134,9 +134,15 @@ pub trait MakerRpc {
     fn data_dir(&self) -> &Path;
     fn config(&self) -> &MakerServerConfig;
     fn shutdown(&self) -> &ShutdownSignal;
-    /// Starts a drain: refuse new swaps and let the serve loop stop the server
-    /// once the swaps in progress are done. Returns at once.
+    /// Starts a drain: refuse new swaps and stop the server once the swaps in
+    /// progress are done. The serve loop checks it, and so does this call
+    /// before setup completes. Returns at once.
     fn start_drain(&self);
+    /// Whether spends are refused: the maker is setting up its fidelity bond
+    /// at startup, and a spend would race it for the same coins.
+    fn refuses_spends(&self) -> bool {
+        false
+    }
     /// Where the client being served is parked, so shutdown can close it
     /// under a blocked read.
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
@@ -242,9 +248,15 @@ fn handle_request<M: MakerRpc>(
             feerate,
         } => {
             let amount = Amount::from_sat(amount);
+            // During setup a spend would race the bond for the same coins.
             // Below the relay floor the tx would not propagate; an invalid
             // rate is the caller's error, not something to repair.
-            if is_unusable_fee_rate(feerate) {
+            if maker.refuses_spends() {
+                RpcMsgResp::ServerError(
+                    "makerd is still setting up its fidelity bond; send-to-address works once that is done"
+                        .to_string(),
+                )
+            } else if is_unusable_fee_rate(feerate) {
                 RpcMsgResp::ServerError(
                     "SendToAddress feerate must be finite and at least the 1 sats/vB relay floor"
                         .to_string(),
@@ -261,20 +273,35 @@ fn handle_request<M: MakerRpc>(
                     change_address_type: AddressType::P2TR,
                 };
 
-                let coins_to_send = lock_debug!(maker.wallet().read())?.coin_select(
-                    amount,
-                    feerate,
-                    address_type,
-                    None,
-                    None,
-                )?;
-                let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
-                    feerate,
-                    destination,
-                    &coins_to_send,
-                )?;
-
-                let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
+                // Selected and claimed under one lock, so the Lightning
+                // watchdog either holds an output first and selection skips
+                // it, or finds it claimed and does not replace the spend that
+                // created it. The claim lasts until the send is out.
+                static SENDS: AtomicU64 = AtomicU64::new(0);
+                let key = format!("rpc-send:{}", SENDS.fetch_add(1, Relaxed));
+                let (coins_to_send, inputs) = {
+                    let mut wallet = lock_debug!(maker.wallet().write())?;
+                    let coins = wallet.coin_select(amount, feerate, address_type, None, None)?;
+                    let inputs: Vec<bitcoin::OutPoint> = coins
+                        .iter()
+                        .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
+                        .collect();
+                    wallet.reserve_swap_locks(&key, &inputs);
+                    (coins, inputs)
+                };
+                let sent = (|| -> Result<bitcoin::Txid, MakerError> {
+                    let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
+                        feerate,
+                        destination,
+                        &coins_to_send,
+                    )?;
+                    Ok(lock_debug!(maker.wallet().read())?.send_tx(&tx)?)
+                })();
+                // A sent transaction's inputs leave the cache with the claim;
+                // otherwise they are only freed, as before the claim.
+                lock_debug!(maker.wallet().write())?
+                    .release_swap_locks(&key, sent.as_ref().ok().map(|_| inputs.as_slice()));
+                let txid = sent?;
 
                 log::info!("Sync at:----handle_request----");
                 lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown())?;
@@ -298,7 +325,7 @@ fn handle_request<M: MakerRpc>(
             maker.shutdown().store(true, Relaxed);
             RpcMsgResp::Shutdown
         }
-        // Only latches the drain: the serve loop does the waiting, so this
+        // Only latches and checks the drain: the serve loop does the waiting, so this
         // sequential RPC server stays free for a following `stop --now`. The
         // latch comes after the reply is written, so an idle maker cannot shut
         // the socket before the caller has its answer.

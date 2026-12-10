@@ -11,6 +11,7 @@ use super::{
     api::{ADDRESS_IMPORT_COUNT, MAX_WATCH_WINDOW, RESTORE_ADDRESS_GAP},
     blockchain::{AnyBlockchain, BackendConfig},
     seed::seal_entropy,
+    seed_cli::WalletInUse,
     storage::{SecretEntropy, SecretXpriv, WalletStore},
 };
 use bip39::Mnemonic;
@@ -201,6 +202,26 @@ impl WalletBackup {
     }
 }
 impl Wallet {
+    /// Opens an existing wallet under its owner lock and writes an encrypted
+    /// backup in the current directory. Prompts to open the wallet if no
+    /// passphrase was supplied.
+    pub fn backup_existing_interactive(
+        wallet_path: &Path,
+        backend: &BackendConfig,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<(), WalletError> {
+        let in_use = WalletInUse::owner(wallet_path)?;
+        let blockchain = AnyBlockchain::from_config(backend)?;
+        Self::require_backend(&blockchain)?;
+        let password = match password {
+            Some(password) => password,
+            None => prompt_password("Enter wallet passphrase: ".to_string())
+                .map_err(|e| WalletError::prompt_failed("failed to read passphrase", e))?,
+        };
+        let wallet = Self::load_with_lock(wallet_path, blockchain, Some(password), in_use)?;
+        Self::backup_interactive(&wallet, None)
+    }
+
     /// Backup and restore need the live chain backend; there is no offline backup.
     pub(crate) fn require_backend(
         blockchain: &AnyBlockchain,
@@ -502,6 +523,7 @@ impl Wallet {
             store,
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
+            retired_outputs: std::collections::HashSet::new(),
             _in_use: Some(in_use),
         })
     }
@@ -995,6 +1017,7 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         );
         store.ln_maker_swaps.insert(
@@ -1012,11 +1035,15 @@ mod tests {
                 invoice: String::new(),
                 preimage: None,
                 refund_txid: None,
+                refund_feerate: None,
+                earlier_refund_txids: Vec::new(),
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,
                 funding_value: None,
                 funding_height: None,
+                claim_deadline: None,
             },
         );
         assert_eq!(
