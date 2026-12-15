@@ -3375,7 +3375,7 @@ fn plan_spend(
     // pending spend, in sat/kvB rounded down as the node compares them: a
     // longer signature can leave a higher fee at a lower feerate.
     let sat_per_kvb = |fee: Amount, vsize: usize| fee.to_sat() * 1000 / vsize as u64;
-    if sat_per_kvb(fee_paid(&tx, value), tx.vsize()) <= sat_per_kvb(paid, pending.vsize()) {
+    if fee_paid(&tx, value) <= paid {
         return Ok(PlannedSpend::Resend(pending));
     }
     let rate = rate_paid(&tx, value, market);
