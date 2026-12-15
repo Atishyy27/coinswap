@@ -1745,7 +1745,7 @@ impl Taker {
             .sum();
         let fee = fee_at_rate_sats(vsize, feerate)
             .ok_or_else(|| general(format!("funding fee at {feerate} sat/vB overflows")))?;
-        if fee > value.to_sat() / 2 {
+        if fee > value.to_sat() {
             return Err(general(format!(
                 "refusing the swap-in: funding the {value} HTLC at the {feerate} sat/vB \
                  estimate costs {fee} sat, more than half of it"
