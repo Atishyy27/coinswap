@@ -3,7 +3,7 @@ use std::{
     io::{ErrorKind, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     thread::sleep,
@@ -134,9 +134,15 @@ pub trait MakerRpc {
     fn data_dir(&self) -> &Path;
     fn config(&self) -> &MakerServerConfig;
     fn shutdown(&self) -> &ShutdownSignal;
-    /// Starts a drain: refuse new swaps and let the serve loop stop the server
-    /// once the swaps in progress are done. Returns at once.
+    /// Starts a drain: refuse new swaps and stop the server once the swaps in
+    /// progress are done. The serve loop checks it, and so does this call
+    /// before setup completes. Returns at once.
     fn start_drain(&self);
+    /// Whether spends are refused: the maker is setting up its fidelity bond
+    /// at startup, and a spend would race it for the same coins.
+    fn refuses_spends(&self) -> bool {
+        false
+    }
     /// Where the client being served is parked, so shutdown can close it
     /// under a blocked read.
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
@@ -148,6 +154,37 @@ pub trait MakerRpc {
     }
     #[cfg(not(feature = "integration-test"))]
     fn get_tor_hostname(&self) -> Result<String, TorError>;
+
+    /// The maker's Lightning backend, when one is configured.
+    ///
+    /// Defaulted to `None` so a maker that serves RPC without Lightning —
+    /// including the guard double below — needs no implementation: the
+    /// handlers answer with an error rather than branching on the build.
+    #[cfg(feature = "lightning")]
+    fn lightning(&self) -> Option<Arc<dyn crate::lightning::LightningBackend>> {
+        None
+    }
+
+    /// The Lightning swaps this maker is serving, newest state as held. An
+    /// error when the inventory cannot be read: an empty list would tell the
+    /// operator nothing is in flight.
+    #[cfg(feature = "lightning")]
+    fn ln_swap_summaries(&self) -> Result<Vec<super::LnSwapSummary>, MakerError> {
+        Ok(Vec::new())
+    }
+
+    /// Runs one Lightning recovery pass now and reports how many swaps it
+    /// examined.
+    ///
+    /// Takes the `Arc` rather than `&self` because the recovery pass hands
+    /// the maker to handlers that keep it alive across a step.
+    #[cfg(feature = "lightning")]
+    fn ln_recover(_maker: &Arc<Self>) -> usize
+    where
+        Self: Sized,
+    {
+        0
+    }
 }
 
 /// [`super::messages::AuthenticatedRpcRequest`] with the request left undecoded, so the token is
@@ -242,9 +279,15 @@ fn handle_request<M: MakerRpc>(
             feerate,
         } => {
             let amount = Amount::from_sat(amount);
+            // During setup a spend would race the bond for the same coins.
             // Below the relay floor the tx would not propagate; an invalid
             // rate is the caller's error, not something to repair.
-            if is_unusable_fee_rate(feerate) {
+            if maker.refuses_spends() {
+                RpcMsgResp::ServerError(
+                    "makerd is still setting up its fidelity bond; send-to-address works once that is done"
+                        .to_string(),
+                )
+            } else if is_unusable_fee_rate(feerate) {
                 RpcMsgResp::ServerError(
                     "SendToAddress feerate must be finite and at least the 1 sats/vB relay floor"
                         .to_string(),
@@ -261,20 +304,35 @@ fn handle_request<M: MakerRpc>(
                     change_address_type: AddressType::P2TR,
                 };
 
-                let coins_to_send = lock_debug!(maker.wallet().read())?.coin_select(
-                    amount,
-                    feerate,
-                    address_type,
-                    None,
-                    None,
-                )?;
-                let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
-                    feerate,
-                    destination,
-                    &coins_to_send,
-                )?;
-
-                let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
+                // Selected and claimed under one lock, so the Lightning
+                // watchdog either holds an output first and selection skips
+                // it, or finds it claimed and does not replace the spend that
+                // created it. The claim lasts until the send is out.
+                static SENDS: AtomicU64 = AtomicU64::new(0);
+                let key = format!("rpc-send:{}", SENDS.fetch_add(1, Relaxed));
+                let (coins_to_send, inputs) = {
+                    let mut wallet = lock_debug!(maker.wallet().write())?;
+                    let coins = wallet.coin_select(amount, feerate, address_type, None, None)?;
+                    let inputs: Vec<bitcoin::OutPoint> = coins
+                        .iter()
+                        .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
+                        .collect();
+                    wallet.reserve_swap_locks(&key, &inputs);
+                    (coins, inputs)
+                };
+                let sent = (|| -> Result<bitcoin::Txid, MakerError> {
+                    let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
+                        feerate,
+                        destination,
+                        &coins_to_send,
+                    )?;
+                    Ok(lock_debug!(maker.wallet().read())?.send_tx(&tx)?)
+                })();
+                // A sent transaction's inputs leave the cache with the claim;
+                // otherwise they are only freed, as before the claim.
+                lock_debug!(maker.wallet().write())?
+                    .release_swap_locks(&key, sent.as_ref().ok().map(|_| inputs.as_slice()));
+                let txid = sent?;
 
                 log::info!("Sync at:----handle_request----");
                 lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown())?;
@@ -298,7 +356,7 @@ fn handle_request<M: MakerRpc>(
             maker.shutdown().store(true, Relaxed);
             RpcMsgResp::Shutdown
         }
-        // Only latches the drain: the serve loop does the waiting, so this
+        // Only latches and checks the drain: the serve loop does the waiting, so this
         // sequential RPC server stays free for a following `stop --now`. The
         // latch comes after the reply is written, so an idle maker cannot shut
         // the socket before the caller has its answer.
@@ -351,6 +409,24 @@ fn handle_request<M: MakerRpc>(
                 Err(error) => RpcMsgResp::ServerError(error.to_string()),
             }
         }
+
+        RpcMsgReq::LnNode => ln_node(maker),
+        RpcMsgReq::LnChannels => ln_channels(maker),
+        RpcMsgReq::LnSwaps => ln_swaps(maker),
+        RpcMsgReq::LnOpenChannel {
+            node_id,
+            address,
+            amount,
+            push_msat,
+            announce,
+        } => ln_open_channel(maker, node_id, address, amount, push_msat, announce),
+        RpcMsgReq::LnCloseChannel {
+            user_channel_id,
+            counterparty,
+            force,
+        } => ln_close_channel(maker, user_channel_id, counterparty, force),
+        RpcMsgReq::LnNewAddress => ln_new_address(maker),
+        RpcMsgReq::LnRecover => ln_recover(maker),
     };
 
     if let Err(e) = send_message(socket, &resp) {
@@ -608,6 +684,217 @@ mod tests {
         );
     }
 
+    /// A maker whose wallet, each time the handler asks for it, tries to
+    /// hold `output` for a Lightning replacement as the watchdog would,
+    /// noting whether it could, and lets go of a hold it got.
+    #[cfg(feature = "lightning")]
+    struct ReplacingWatchdogDouble {
+        wallet: RwLock<Wallet>,
+        output: bitcoin::OutPoint,
+        held: Mutex<Vec<bool>>,
+        config: MakerServerConfig,
+        data_dir: std::path::PathBuf,
+        shutdown: ShutdownSignal,
+    }
+
+    #[cfg(feature = "lightning")]
+    impl MakerRpc for ReplacingWatchdogDouble {
+        fn wallet(&self) -> &RwLock<Wallet> {
+            let mut wallet = self.wallet.write().unwrap();
+            let held = wallet.hold_for_replacement("ln-replace:watchdog", self.output);
+            wallet.release_swap_locks("ln-replace:watchdog", None);
+            self.held.lock().unwrap().push(held);
+            &self.wallet
+        }
+        fn data_dir(&self) -> &Path {
+            &self.data_dir
+        }
+        fn config(&self) -> &MakerServerConfig {
+            &self.config
+        }
+        fn shutdown(&self) -> &ShutdownSignal {
+            &self.shutdown
+        }
+        fn start_drain(&self) {}
+        #[cfg(not(feature = "integration-test"))]
+        fn get_tor_hostname(&self) -> Result<String, TorError> {
+            unreachable!("send-to-address never asks for the hostname")
+        }
+    }
+
+    /// From coin selection until the send is out, the coins a send-to-address
+    /// spends are claimed, so the watchdog cannot hold one to replace the
+    /// spend that created it. Here the node refuses the send, which frees
+    /// them.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn send_to_address_claims_its_coins_until_the_send_is_out() {
+        use crate::wallet::{AnyBlockchain, CoreRPC, CoreRpcConfig};
+        use bitcoin::hashes::Hash;
+        use bitcoind::bitcoincore_rpc::json::ListUnspentResultEntry;
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        let destination = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x08; 20]].concat()),
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let change = destination.to_string();
+        let (url, calls) =
+            crate::watch_tower::watcher::tests::mock_core_rpc(move |method, _| match method {
+                "getblockcount" => Ok(json!(100)),
+                "deriveaddresses" => Ok(json!([change])),
+                _ => Err(json!({ "code": -26, "message": "the node refused the send" })),
+            });
+        wallet.blockchain = AnyBlockchain::CoreRPC(
+            CoreRPC::new(&CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let output = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([5; 32]), 0);
+        // A coin of the wallet's first receive key, as a node lists it.
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account
+                    .fingerprint(&bitcoin::secp256k1::Secp256k1::new())
+                    .to_string())
+            })
+            .unwrap();
+        wallet
+            .update_utxo_cache(vec![ListUnspentResultEntry {
+                txid: output.txid,
+                vout: output.vout,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: bitcoin::ScriptBuf::from_bytes(
+                    [&[0x00, 0x14][..], &[0x07; 20]].concat(),
+                ),
+                amount: Amount::from_sat(100_000),
+                confirmations: 1,
+                spendable: true,
+                solvable: true,
+                descriptor: Some(format!("wpkh([{fingerprint}/0/0])")),
+                safe: true,
+            }])
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let cookie = write_rpc_cookie(dir.path()).unwrap();
+        let maker = Arc::new(ReplacingWatchdogDouble {
+            wallet: RwLock::new(wallet),
+            output,
+            held: Mutex::new(Vec::new()),
+            config: MakerServerConfig::default(),
+            data_dir: dir.path().to_path_buf(),
+            shutdown: ShutdownSignal::new(),
+        });
+        send_message(
+            &mut client,
+            &AuthenticatedRpcRequest {
+                token: cookie.clone(),
+                request: RpcMsgReq::SendToAddress {
+                    address: destination.to_string(),
+                    amount: 50_000,
+                    feerate: MIN_RELAY_FEE_RATE,
+                },
+            },
+        )
+        .unwrap();
+        let sent = handle_request(&maker, &mut server, &cookie);
+        assert!(sent.is_err(), "the node refused the send: {:?}", sent);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["getblockcount", "deriveaddresses", "sendrawtransaction"]
+        );
+        assert_eq!(*maker.held.lock().unwrap(), [true, false, false, false]);
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.store.swap_locks.is_empty());
+        assert!(wallet
+            .list_all_utxo()
+            .iter()
+            .any(|utxo| bitcoin::OutPoint::new(utxo.txid, utxo.vout) == output));
+    }
+
+    /// A maker with no Lightning backend answers the Lightning commands with
+    /// a reason, not a decode failure or a panic.
+    ///
+    /// The commands stay in the RPC enum in every build, so this is the path
+    /// an operator hits on a maker that has Lightning compiled in but no
+    /// sidecar configured — by far the likeliest way to meet them.
+    #[test]
+    fn lightning_commands_explain_themselves_without_a_backend() {
+        for request in [
+            RpcMsgReq::LnNode,
+            RpcMsgReq::LnChannels,
+            RpcMsgReq::LnNewAddress,
+            RpcMsgReq::LnOpenChannel {
+                node_id: "02".repeat(33),
+                address: "127.0.0.1:9735".to_string(),
+                amount: 100_000,
+                push_msat: None,
+                announce: false,
+            },
+            RpcMsgReq::LnCloseChannel {
+                user_channel_id: "1".to_string(),
+                counterparty: "02".repeat(33),
+                force: false,
+            },
+        ] {
+            let label = format!("{request:?}");
+            let reply = rpc_round_trip(move |cookie| AuthenticatedRpcRequest {
+                token: cookie.to_string(),
+                request,
+            })
+            .unwrap_or_else(|e| panic!("{} must answer, got {:?}", label, e));
+            match reply {
+                RpcMsgResp::ServerError(reason) => assert!(
+                    reason.to_lowercase().contains("lightning"),
+                    "{label} should name Lightning as the reason, got: {}",
+                    reason
+                ),
+                other => panic!("{} expected a ServerError, got {:?}", label, other),
+            }
+        }
+
+        // Two exceptions, both reading the maker's own records rather than
+        // its node: they answer with "nothing on record" instead of an
+        // error, because that is the true answer and an operator checking on
+        // a stuck swap should not have to guess which of the two it got.
+        let reply = rpc_round_trip(|cookie| AuthenticatedRpcRequest {
+            token: cookie.to_string(),
+            request: RpcMsgReq::LnSwaps,
+        })
+        .expect("ln-swaps must answer");
+        match reply {
+            RpcMsgResp::LnSwapsResp(swaps) => assert!(swaps.is_empty()),
+            RpcMsgResp::ServerError(reason) => {
+                assert!(reason.to_lowercase().contains("lightning"), "{}", reason)
+            }
+            other => panic!("expected a swap list, got {:?}", other),
+        }
+
+        let reply = rpc_round_trip(|cookie| AuthenticatedRpcRequest {
+            token: cookie.to_string(),
+            request: RpcMsgReq::LnRecover,
+        })
+        .expect("ln-recover must answer");
+        match reply {
+            RpcMsgResp::LnRecoverResp(examined) => assert_eq!(examined, 0),
+            RpcMsgResp::ServerError(reason) => {
+                assert!(reason.to_lowercase().contains("lightning"), "{}", reason)
+            }
+            other => panic!("expected a recovery count, got {:?}", other),
+        }
+    }
+
     /// `StopAfterSwaps` only starts a drain and answers at once; `Stop` still
     /// shuts the server down on the spot.
     #[test]
@@ -650,4 +937,257 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
     }
+
+    /// A maker whose swap inventory cannot be read, as after a handler
+    /// panicked holding its lock.
+    #[cfg(feature = "lightning")]
+    struct UnreadableSwapsDouble {
+        config: MakerServerConfig,
+        shutdown: ShutdownSignal,
+    }
+
+    #[cfg(feature = "lightning")]
+    impl MakerRpc for UnreadableSwapsDouble {
+        fn wallet(&self) -> &RwLock<Wallet> {
+            unreachable!("ln-swaps reads the swap map, not the wallet")
+        }
+        fn data_dir(&self) -> &Path {
+            unreachable!("ln-swaps needs no data directory")
+        }
+        fn config(&self) -> &MakerServerConfig {
+            &self.config
+        }
+        fn shutdown(&self) -> &ShutdownSignal {
+            &self.shutdown
+        }
+        fn start_drain(&self) {}
+        #[cfg(not(feature = "integration-test"))]
+        fn get_tor_hostname(&self) -> Result<String, TorError> {
+            unreachable!("ln-swaps never asks for the hostname")
+        }
+        fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
+            Err(MakerError::MutexPossion)
+        }
+    }
+
+    /// An unreadable inventory is an error, never an empty list: "no swaps"
+    /// is the one answer an operator checking on a stuck swap must not get
+    /// by mistake.
+    #[test]
+    #[cfg(feature = "lightning")]
+    fn ln_swaps_reports_an_unreadable_inventory_as_an_error() {
+        let maker = Arc::new(UnreadableSwapsDouble {
+            config: MakerServerConfig::default(),
+            shutdown: ShutdownSignal::default(),
+        });
+        match super::lightning_rpc::ln_swaps(&maker) {
+            RpcMsgResp::ServerError(reason) => {
+                assert!(reason.contains("unavailable"), "{}", reason)
+            }
+            other => panic!("expected a ServerError, got {:?}", other),
+        }
+    }
 }
+
+/// The Lightning RPC handlers.
+///
+/// Each exists twice: once for a build with the `lightning` feature, and once
+/// without, where it answers with an error naming the reason. The commands
+/// stay in the RPC enum either way, so `maker-cli` is the same binary against
+/// either build and a caller gets a message instead of a decode failure.
+#[cfg(feature = "lightning")]
+mod lightning_rpc {
+    use std::sync::Arc;
+
+    use bitcoin::{secp256k1::PublicKey, Amount};
+
+    use super::{MakerRpc, RpcMsgResp};
+    use crate::{
+        lightning::{ChannelId, LightningBackend, OpenChannelRequest},
+        maker::rpc::{LnChannelSummary, LnNodeStatus},
+    };
+
+    /// The backend, or the reply explaining why there is none.
+    fn backend<M: MakerRpc>(maker: &Arc<M>) -> Result<Arc<dyn LightningBackend>, RpcMsgResp> {
+        maker.lightning().ok_or_else(|| {
+            RpcMsgResp::ServerError(
+                "Lightning is not configured; set ldk_server_url, ldk_api_key_path and \
+                 ldk_tls_cert_path in the maker config"
+                    .to_string(),
+            )
+        })
+    }
+
+    pub(super) fn ln_node<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
+        let ln = match backend(maker) {
+            Ok(ln) => ln,
+            Err(resp) => return resp,
+        };
+        // Both calls or neither: a status that reported an identity with no
+        // balances would read as a node with no money.
+        match (ln.node_info(), ln.balances()) {
+            (Ok(info), Ok(balances)) => RpcMsgResp::LnNodeResp(LnNodeStatus {
+                node_id: info.node_id.to_string(),
+                block_height: info.block_height,
+                onchain_total_sat: balances.total_onchain.to_sat(),
+                onchain_spendable_sat: balances.spendable_onchain.to_sat(),
+                anchor_reserve_sat: balances.anchor_reserve.to_sat(),
+                lightning_total_sat: balances.total_lightning.to_sat(),
+            }),
+            (Err(e), _) | (_, Err(e)) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    pub(super) fn ln_channels<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
+        let ln = match backend(maker) {
+            Ok(ln) => ln,
+            Err(resp) => return resp,
+        };
+        match ln.list_channels() {
+            Ok(channels) => RpcMsgResp::LnChannelsResp(
+                channels
+                    .into_iter()
+                    .map(|c| LnChannelSummary {
+                        user_channel_id: c.user_channel_id.to_string(),
+                        channel_id: c.channel_id,
+                        counterparty: c.counterparty.to_string(),
+                        capacity_sat: c.value.to_sat(),
+                        outbound_msat: c.outbound_capacity_msat,
+                        inbound_msat: c.inbound_capacity_msat,
+                        confirmations: c.confirmations,
+                        state: format!("{:?}", c.state),
+                        is_usable: c.is_usable,
+                        is_outbound: c.is_outbound,
+                    })
+                    .collect(),
+            ),
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    pub(super) fn ln_swaps<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
+        // Read from the maker's own records rather than the node: a swap the
+        // maker is serving exists whether or not its node is reachable.
+        match maker.ln_swap_summaries() {
+            Ok(swaps) => RpcMsgResp::LnSwapsResp(swaps),
+            Err(e) => RpcMsgResp::ServerError(format!("Lightning swap list unavailable: {e:?}")),
+        }
+    }
+
+    pub(super) fn ln_open_channel<M: MakerRpc>(
+        maker: &Arc<M>,
+        node_id: String,
+        address: String,
+        amount: u64,
+        push_msat: Option<u64>,
+        announce: bool,
+    ) -> RpcMsgResp {
+        let ln = match backend(maker) {
+            Ok(ln) => ln,
+            Err(resp) => return resp,
+        };
+        let node_pubkey = match node_id.parse::<PublicKey>() {
+            Ok(key) => key,
+            Err(e) => return RpcMsgResp::ServerError(format!("node id: {e}")),
+        };
+        match ln.open_channel(OpenChannelRequest {
+            node_pubkey,
+            address,
+            channel_amount: Amount::from_sat(amount),
+            push_to_counterparty_msat: push_msat,
+            announce_channel: announce,
+        }) {
+            Ok(id) => RpcMsgResp::LnOpenChannelResp(id.to_string()),
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    pub(super) fn ln_close_channel<M: MakerRpc>(
+        maker: &Arc<M>,
+        user_channel_id: String,
+        counterparty: String,
+        force: bool,
+    ) -> RpcMsgResp {
+        let ln = match backend(maker) {
+            Ok(ln) => ln,
+            Err(resp) => return resp,
+        };
+        let peer = match counterparty.parse::<PublicKey>() {
+            Ok(key) => key,
+            Err(e) => return RpcMsgResp::ServerError(format!("counterparty: {e}")),
+        };
+        match ln.close_channel(&ChannelId(user_channel_id), &peer, force) {
+            Ok(()) => RpcMsgResp::LnCloseChannelResp,
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    pub(super) fn ln_new_address<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
+        let ln = match backend(maker) {
+            Ok(ln) => ln,
+            Err(resp) => return resp,
+        };
+        match ln.new_onchain_address() {
+            Ok(address) => RpcMsgResp::LnNewAddressResp(address.to_string()),
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    pub(super) fn ln_recover<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
+        // Deliberately not gated on a reachable backend: the pass itself
+        // bails when there is none, and an operator running this wants to
+        // know how many swaps are on record either way.
+        RpcMsgResp::LnRecoverResp(M::ln_recover(maker))
+    }
+}
+
+#[cfg(not(feature = "lightning"))]
+mod lightning_rpc {
+    use std::sync::Arc;
+
+    use super::{MakerRpc, RpcMsgResp};
+
+    /// The same answer for every Lightning command in a build without the
+    /// feature: the command is known, the capability is not compiled in.
+    fn unsupported() -> RpcMsgResp {
+        RpcMsgResp::ServerError("this maker was built without the `lightning` feature".to_string())
+    }
+
+    pub(super) fn ln_node<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_channels<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_swaps<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_open_channel<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _node_id: String,
+        _address: String,
+        _amount: u64,
+        _push_msat: Option<u64>,
+        _announce: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_close_channel<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _user_channel_id: String,
+        _counterparty: String,
+        _force: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_new_address<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
+        unsupported()
+    }
+    pub(super) fn ln_recover<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
+        unsupported()
+    }
+}
+
+use lightning_rpc::{
+    ln_channels, ln_close_channel, ln_new_address, ln_node, ln_open_channel, ln_recover, ln_swaps,
+};
