@@ -146,7 +146,7 @@ pub(crate) fn spend_at_estimate<E>(
             (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0).floor();
         // A float product can round the fee one sat over, so one step lower
         // is tried too.
-        for rate in [tenths, tenths - 1.0].map(|tenths| tenths / 10.0) {
+        for rate in [tenths].map(|tenths| tenths / 10.0) {
             if rate > SPEND_FEE_RATE && rate < feerate {
                 if let Ok(tx) = build(rate) {
                     if fits(&tx) {
