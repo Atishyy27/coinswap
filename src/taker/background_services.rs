@@ -823,6 +823,8 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         );
         wallet.store.ln_maker_swaps.insert(
@@ -840,11 +842,15 @@ mod tests {
                 invoice: "pending".into(),
                 preimage: None,
                 refund_txid: None,
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,
                 funding_value: None,
                 funding_height: None,
+                claim_deadline: None,
+                auth_secret: None,
+                authorized_height: None,
             },
         );
         let wallet = RwLock::new(wallet);
