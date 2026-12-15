@@ -147,7 +147,7 @@ pub(crate) fn spend_at_estimate<E>(
             / 10.0;
         // A float product can round the fee one sat over, so one step lower
         // is tried too.
-        for rate in [capped, capped - 0.1] {
+        for rate in [capped.min(SPEND_FEE_RATE)] {
             if rate > SPEND_FEE_RATE && rate < feerate {
                 if let Ok(tx) = build(rate) {
                     if fits(&tx) {
