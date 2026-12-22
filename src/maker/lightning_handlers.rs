@@ -3136,12 +3136,12 @@ pub(crate) fn refund_fee(
 
 /// The sweep that replaces `refund`, the taker's pending refund paying
 /// `refund_paid`, with its rate. It pays `to_beat`, the fee of the refund and
-/// anything spending from it, plus the replacement step for
-/// [`SPEND_TX_VSIZE`]. It also pays more per vbyte than the refund by that
-/// step, since a replacement must, and the sweep is the larger of the two.
-/// It takes `floor_rate`, the market or recorded rate, when that is more and
-/// the HTLC affords it. `None` when the HTLC cannot pay even the least that
-/// replaces the refund.
+/// anything spending from it, plus the replacement step for its own size,
+/// and more per vbyte than the refund by that step, as the node asks. The
+/// fee is sized on the sweep itself, and the rate is the one that pays it on
+/// [`SPEND_TX_VSIZE`], as the sweep is built. It takes `floor_rate`, the
+/// market or recorded rate, when that is more and the HTLC affords it.
+/// `None` when the HTLC cannot pay even the least that replaces the refund.
 pub(crate) fn outbid_refund<E>(
     build: impl Fn(f64) -> Result<bitcoin::Transaction, E>,
     value: Amount,
@@ -3152,9 +3152,9 @@ pub(crate) fn outbid_refund<E>(
     to_beat: Amount,
 ) -> Result<Option<(bitcoin::Transaction, f64)>, E> {
     let refund_rate = refund_paid.to_sat() as f64 / refund.vsize() as f64;
-    let needed = (to_beat.to_sat() as f64 / SPEND_TX_VSIZE as f64 + increment)
-        .max(refund_rate + increment)
-        .max(SPEND_FEE_RATE);
+    let vsize = build(floor_rate.max(SPEND_FEE_RATE))?.vsize() as f64;
+    let fee = (to_beat.to_sat() as f64 + increment * vsize).max((refund_rate + increment) * vsize);
+    let needed = (fee / SPEND_TX_VSIZE as f64).max(SPEND_FEE_RATE);
     // The market or recorded rate when the HTLC affords it, else the least
     // that still replaces the refund. A build the dust fallback undid pays
     // less than its rate asks, so it is never sent.
@@ -3164,7 +3164,9 @@ pub(crate) fn outbid_refund<E>(
     }
     for rate in rates {
         let sweep = build(rate)?;
-        if rate_paid(&sweep, value, rate) == rate {
+        if rate_paid(&sweep, value, rate) == rate
+            && replaces_refund(&sweep, value, increment, refund, refund_paid, to_beat)
+        {
             return Ok(Some((sweep, rate)));
         }
     }
@@ -4800,9 +4802,9 @@ mod tests {
             to_beat,
         )
         .unwrap()
-        .expect("13 sat/vB replaces the family");
-        assert_eq!(rate, 13.0);
-        assert_eq!(fee_paid(&sweep, value), Amount::from_sat(1_950));
+        .expect("the least that replaces the family fits");
+        assert_eq!(fee_paid(&sweep, value), Amount::from_sat(1_936));
+        assert_eq!(rate, 1_936.0 / SPEND_TX_VSIZE as f64);
         assert!(replaces(&sweep, &refund, value, to_beat));
     }
 
@@ -4930,7 +4932,7 @@ mod tests {
     /// taker's refund by the node's rules, though a bid would pay more: a
     /// 6,450 sat sweep of 149 vB replaces a 6,000 sat refund of 141 vB at a
     /// 1 sat/vB step, 301 sat over the fee rule and 0.7 sat/vB over the
-    /// feerate rule, where the bid asks 6,533 sat.
+    /// feerate rule, where the bid asks 6,490 sat.
     #[test]
     fn a_held_sweep_that_replaces_the_refund_is_kept() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
@@ -4959,7 +4961,7 @@ mod tests {
         let (bid, _) = outbid_refund(build, value, 43.0, 1.0, &refund, to_beat, to_beat)
             .unwrap()
             .unwrap();
-        assert_eq!(fee_paid(&bid, value), Amount::from_sat(6_533));
+        assert_eq!(fee_paid(&bid, value), Amount::from_sat(6_490));
         let output = OutPoint::new(recorded.compute_txid(), 0);
         maker
             .wallet
@@ -4986,15 +4988,15 @@ mod tests {
         maker.watch_service.shutdown();
     }
 
-    /// The recorded sweep goes out when no new bid fits but it still
-    /// replaces the refund: a 37,500 sat sweep of about 137 vB replaces a
-    /// 34,200 sat refund of about 129 vB at a 1 sat/vB step, where the bid
-    /// asks about 39,918 sat of the 40,000 and would leave dust.
+    /// A bid is sized on the sweep, not on the 150 vB it is built for: a
+    /// 37,500 sat sweep of 137 vB replaces a 34,200 sat refund of 129 vB at
+    /// a 1 sat/vB step, where pricing the step on 150 vB asked about 39,918
+    /// sat of the 40,000 and refused a sweep the node takes.
     #[test]
-    fn a_recorded_sweep_that_replaces_the_refund_goes_out_when_no_bid_fits() {
+    fn a_bid_is_sized_on_the_sweep_not_the_spend_model() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
-        let (maker, swap, refund, sent) = contested_sweep(
+        let (maker, swap, refund, _) = contested_sweep(
             dir.path(),
             p2wpkh.clone(),
             Some(250.0),
@@ -5003,11 +5005,40 @@ mod tests {
             true,
         );
         let (_, value) = swap.funding.unwrap();
-        let recorded = sweep_to(&swap, value, p2wpkh, 250.0);
         let to_beat = Amount::from_sat(34_200);
+        assert_eq!(fee_paid(&refund, value), to_beat);
+        let build = |rate| Ok::<_, MakerError>(sweep_to(&swap, value, p2wpkh.clone(), rate));
+        let (bid, rate) = outbid_refund(build, value, 250.0, 1.0, &refund, to_beat, to_beat)
+            .unwrap()
+            .expect("the sweep the node takes is bid");
+        assert_eq!(rate, 250.0);
+        assert_eq!(fee_paid(&bid, value), Amount::from_sat(37_500));
+        assert!(replaces(&bid, &refund, value, to_beat));
+        maker.watch_service.shutdown();
+    }
+
+    /// The recorded sweep goes out when no new bid fits but it still
+    /// replaces the refund: a 39,675 sat sweep of 137 vB replaces a 37,350
+    /// sat refund of 129 vB at a 1 sat/vB step, where a bid asks 39,803 sat
+    /// of the 40,000 and would leave dust.
+    #[test]
+    fn a_recorded_sweep_that_replaces_the_refund_goes_out_when_no_bid_fits() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let (maker, swap, refund, sent) = contested_sweep(
+            dir.path(),
+            p2wpkh.clone(),
+            Some(264.5),
+            249.0,
+            Some(Amount::from_sat(37_350)),
+            true,
+        );
+        let (_, value) = swap.funding.unwrap();
+        let recorded = sweep_to(&swap, value, p2wpkh, 264.5);
+        let to_beat = Amount::from_sat(37_350);
         assert_eq!(value, Amount::from_sat(40_000));
         assert_eq!(fee_paid(&refund, value), to_beat);
-        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(37_500));
+        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(39_675));
         assert!(replaces(&recorded, &refund, value, to_beat));
         let build = |rate| {
             Ok::<_, MakerError>(sweep_to(
@@ -5018,7 +5049,7 @@ mod tests {
             ))
         };
         assert_eq!(
-            outbid_refund(build, value, 250.0, 1.0, &refund, to_beat, to_beat).unwrap(),
+            outbid_refund(build, value, 264.5, 1.0, &refund, to_beat, to_beat).unwrap(),
             None
         );
         let ln = Arc::new(crate::lightning::MockLightningBackend::new());
@@ -5032,7 +5063,7 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![recorded]);
         assert_eq!(
             maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
-            Some(250.0)
+            Some(264.5)
         );
         maker.watch_service.shutdown();
     }
