@@ -1698,7 +1698,7 @@ pub fn interactive_select(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A SOCKS5 proxy on a free local port that answers each step of the
     /// handshake after `step`. Returns the port and the proxy thread.
     #[cfg(not(feature = "integration-test"))]
@@ -1962,7 +1962,9 @@ mod tests {
     /// A fake Tor control port. Answers each command it reads with the next
     /// scripted reply, stays silent once the script runs out, and keeps the
     /// connection open until the client hangs up. Returns the commands it read.
-    fn fake_tor_control(replies: Vec<&'static str>) -> (u16, thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn fake_tor_control(
+        replies: Vec<&'static str>,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {

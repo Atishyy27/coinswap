@@ -873,6 +873,10 @@ pub struct MakerServer {
     /// running. Its presence is the draining flag. The first request sets it,
     /// so asking again does not extend the wait.
     drain_deadline: OnceLock<Instant>,
+    /// The onion address the startup step got from Tor. `show-tor-address`
+    /// reports it, since asking Tor again replaces the live service.
+    #[cfg(not(feature = "integration-test"))]
+    tor_address: OnceLock<String>,
     /// Completed swaps that have left `ongoing_swaps` but are still sweeping
     /// or finalizing. A drain waits for them too.
     settling_swaps: AtomicUsize,
@@ -997,6 +1001,25 @@ pub struct IdleSwapData {
 }
 
 impl MakerServer {
+    /// Starts the maker's onion service and keeps its address, which
+    /// `show-tor-address` then reports without touching the service.
+    #[cfg(not(feature = "integration-test"))]
+    pub(crate) fn start_onion_service(&self) -> Result<String, crate::utill::TorError> {
+        let tor_key_bytes = lock_debug!(self.wallet.read())
+            .map_err(|_| crate::utill::TorError::General("wallet lock poisoned".into()))?
+            .derive_tor_key();
+
+        let hostname = crate::utill::get_tor_hostname(
+            &self.data_dir,
+            self.config.control_port,
+            self.config.network_port,
+            &self.config.tor_auth_password,
+            tor_key_bytes,
+        )?;
+        let _ = self.tor_address.set(hostname.clone());
+        Ok(hostname)
+    }
+
     /// Restores `config.wallet_name` from a backup file, or from a seed phrase
     /// prompted for. Runs before `init`, which would create a fresh wallet.
     pub fn restore_wallet(
@@ -1212,6 +1235,8 @@ impl MakerServer {
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
+            #[cfg(not(feature = "integration-test"))]
+            tor_address: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
@@ -4592,17 +4617,12 @@ impl MakerRpc for MakerServer {
 
     #[cfg(not(feature = "integration-test"))]
     fn get_tor_hostname(&self) -> Result<String, crate::utill::TorError> {
-        let tor_key_bytes = lock_debug!(self.wallet.read())
-            .map_err(|_| crate::utill::TorError::General("wallet lock poisoned".into()))?
-            .derive_tor_key();
-
-        crate::utill::get_tor_hostname(
-            &self.data_dir,
-            self.config.control_port,
-            self.config.network_port,
-            &self.config.tor_auth_password,
-            tor_key_bytes,
-        )
+        self.tor_address.get().cloned().ok_or_else(|| {
+            crate::utill::TorError::General(
+                "no onion service: makerd started in recovery-only mode, see its startup log"
+                    .into(),
+            )
+        })
     }
 }
 
@@ -4918,6 +4938,63 @@ pub(crate) mod tests {
         assert!(!maker.is_shutdown());
     }
 
+    /// Startup asks Tor once, with AUTHENTICATE then ADD_ONION, and
+    /// `show-tor-address` only reads what it got back: the recovery-only error
+    /// before, then `abcd.onion` twice, with no connection to the control port.
+    #[cfg(not(feature = "integration-test"))]
+    #[test]
+    fn show_tor_address_reports_the_startup_address() {
+        use crate::{
+            maker::rpc::server::MakerRpc,
+            utill::{tests::fake_tor_control, TorError},
+        };
+        use bitcoind::bitcoincore_rpc::jsonrpc::base64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), Vec::new());
+        // Where the RPC reads would connect if they talked to Tor.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+
+        Arc::get_mut(&mut maker).unwrap().config.control_port = silent_port;
+        let before = MakerRpc::get_tor_hostname(&*maker);
+        assert!(matches!(
+            before,
+            Err(TorError::General(e))
+                if e == "no onion service: makerd started in recovery-only mode, see its startup log"
+        ));
+        assert_eq!(
+            silent.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let (tor_port, tor) =
+            fake_tor_control(vec!["250 OK\r\n", "250-ServiceID=abcd\r\n250 OK\r\n"]);
+        Arc::get_mut(&mut maker).unwrap().config.control_port = tor_port;
+        assert_eq!(maker.start_onion_service().unwrap(), "abcd.onion");
+        let tor_key = maker.wallet.read().unwrap().derive_tor_key();
+        assert_eq!(
+            tor.join().unwrap(),
+            [
+                r#"AUTHENTICATE """#.to_string(),
+                format!(
+                    "ADD_ONION ED25519-V3:{} Flags=Detach Port=21,127.0.0.1:6102",
+                    base64::encode(tor_key)
+                ),
+            ]
+        );
+
+        Arc::get_mut(&mut maker).unwrap().config.control_port = silent_port;
+        for _ in 0..2 {
+            assert_eq!(MakerRpc::get_tor_hostname(&*maker).unwrap(), "abcd.onion");
+        }
+        assert_eq!(
+            silent.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     pub(crate) fn compat_test_maker(
         path: &Path,
         require_features: Vec<String>,
@@ -4953,6 +5030,8 @@ pub(crate) mod tests {
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
+            #[cfg(not(feature = "integration-test"))]
+            tor_address: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),

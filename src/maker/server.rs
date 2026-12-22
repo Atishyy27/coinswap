@@ -14,8 +14,6 @@ use std::{
 
 use bitcoin::OutPoint;
 
-#[cfg(not(feature = "integration-test"))]
-use crate::maker::rpc::server::MakerRpc;
 use crate::{
     bip324_stream::{Bip324Error, PeerStream, PlaintextStream},
     error::NetError,
@@ -361,7 +359,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         .is_some()
         .then(|| format!("127.0.0.1:{}", maker.config.network_port));
     #[cfg(not(feature = "integration-test"))]
-    let maker_address = match listener.as_ref().map(|_| maker.get_tor_hostname()) {
+    let maker_address = match listener.as_ref().map(|_| maker.start_onion_service()) {
         None => None,
         Some(Ok(hostname)) => Some(hostname),
         Some(Err(e)) => {
@@ -377,8 +375,8 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 
     // Spawn RPC server thread for maker-cli operations. Before the bond and
     // liquidity waits, which have no deadline: maker-cli, `stop` included, must
-    // reach the maker during them. After the bounded Tor step, so a
-    // `show-tor-address` cannot race it for the onion service. The bond setup
+    // reach the maker during them. After the bounded Tor step, so
+    // `show-tor-address` has the address to report. The bond setup
     // flag is set first, so no spend gets in before the bond setup starts.
     maker.setting_up.store(maker_address.is_some(), Relaxed);
     let maker_rpc = Arc::clone(&maker);
