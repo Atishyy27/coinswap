@@ -2,6 +2,10 @@
 
 The **Taker** is the party that initiates the openswap. It discovers makers, requests offers from them and selects suitable makers for the swap.
 
+BIP324 is opt-in. The Taker talks to makers that serve [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki) over it: the connection is encrypted, and the maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. A plaintext connection has neither encryption nor that signature.
+
+Every maker is reached through its onion address, which authenticates the maker on first contact, and Tor encrypts the connection end to end, so nobody on the path can break the handshake to fake an older maker. Once a maker has answered over BIP324 with a Hello that lists `bip324-v1`, the offerbook records it for good, even if the Taker then turns the maker down. When the Taker already knows the maker's offer key, it records the maker only after the session is signed with that key, so another peer cannot lock the real maker out. The record survives stale pruning, rediscovery, removal and a restart. The Taker never talks plaintext to that maker again, and a maker that stops serving BIP324 stays unreachable. Plaintext is only for makers that have never listed `bip324-v1`.
+
 In this tutorial, we will guide you through the process of setting up and running the taker, and conducting a openswap.
 
 ## Setup
@@ -127,7 +131,7 @@ If you build the taker with `--features lightning`, it also has the `ln-swap-in`
 
 ### Key Points About Command Arguments
 
-- The wallet passphrase creates and opens the wallet file, which is always encrypted (see [wallet security](./wallet-security.md)). Give it with `--password-file <FILE>` (one trailing newline is dropped) or with `-p`/`--PASSWORD`, never both. Prefer the file: other users on the machine can see `-p` in the process list. One of the two is **required** every time a command opens the wallet; the passphrase is never saved. `restore` instead asks for the new wallet's passphrase at a prompt. `show-seed` and `attach-seed` refuse both options and ask only at a hidden prompt.
+- The wallet passphrase creates and opens the encrypted wallet file. Use either `--password-file <FILE>` (one trailing newline is dropped) or `-p`/`--PASSWORD`. Prefer the file because other users can see `-p` in the process list. Most commands that open a wallet require one of these flags. `backup` and `list-swaps` prompt for the passphrase if you omit both flags. `restore` prompts for the new wallet's passphrase. `show-seed` and `attach-seed` refuse both flags and ask at a hidden prompt. See [wallet security](./wallet-security.md).
 
 - The `-r` or `--ADDRESS:PORT` option specifies the Bitcoin Core RPC address and port. By default, this is set to `127.0.0.1:38332`.
 
@@ -150,7 +154,7 @@ If you build the taker with `--features lightning`, it also has the `ln-swap-in`
   $ ./taker -r 127.0.0.1:38332 -a myuser:mypass --password-file ./wallet.pass <SUBCOMMAND>
 ```
 
-> **Note:** Every `taker` command opens the encrypted wallet, so each invocation needs `--password-file` or `-p` (except `restore`, which prompts for the new wallet's passphrase, and `show-seed` and `attach-seed`, which prompt for the current one). The tutorial's bare `taker <SUBCOMMAND>` examples assume one is supplied.
+> **Note:** The tutorial's bare `taker <SUBCOMMAND>` examples assume `--password-file` or `-p` for commands that require it. `backup` and `list-swaps` prompt if you omit both flags. `restore` asks for the new wallet's passphrase. `show-seed` and `attach-seed` ask for the current one at a hidden prompt.
 
 > **Note:** Only the market commands need the Tor control port: `fetch-offers`, `list-offers`, `poll-maker`, `remove-maker`, `open-swap` and the `ln-swap-*` commands. Wallet commands such as `get-new-address`, `get-balances`, `send-to-address`, `recover` and `backup` need only the blockchain backend. With `--electrum-tor`, that backend uses the Tor SOCKS proxy, so Tor must run for these commands too.
 
@@ -204,6 +208,8 @@ The balance categories are explained as follows:
 - **regular**: All single signature regular wallet coins (seed balance)
 - **spendable**: Total spendable amount in wallet (regular + swap balance)
 - **swap**: All 2of2 multisig coins received in swaps
+
+Mining rewards enter the spendable balance at 101 confirmations.
 
 ### List All UTXOs
 
@@ -532,13 +538,15 @@ A contract can stay locked on purpose. Once your node receives its coins from a 
 
 ### Backing Up the Wallet
 
-To back up the selected wallet (use `-w` to pick a non-default wallet), run:
+To back up an existing wallet, run:
 
 ```bash
 $ taker backup
 ```
 
-The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. The command asks for two passphrases at hidden prompts. First it asks for your current wallet passphrase, even though the wallet is already unlocked: that fresh entry authorizes putting the seed phrase into the backup. Then it asks for a backup passphrase, which encrypts only the backup file.
+Use `-w` to select another wallet. If the wallet file is missing, the command exits with an error.
+
+The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. If you omit `--password-file` and `-p`, the command asks for the wallet passphrase to open the wallet. It then asks for the current wallet passphrase to authorize the export, followed by a separate passphrase to encrypt the backup file. All prompts hide your input.
 
 Backup and restore both need your Bitcoin Core or Electrum backend running and reachable. They stop with an error if it is not.
 
@@ -713,7 +721,7 @@ Go back only like this:
 ### Later releases
 
 - A newer wallet may need a feature your build does not have. Your build then refuses to open it and names the missing feature. Upgrade and try again.
-- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
+- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off. `bip324-v1` is about the connection, not the swap: with it, your node deals only with a Maker it reached over BIP324 and refuses a plaintext one, also when it fetches offers. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
 - Changing the default of `require_features` in a later release counts as a break.
 
 ### A coin that stays locked

@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use bip324::SessionId;
 use bitcoin::{bip32::ChainCode, Amount, OutPoint, PublicKey, Transaction, Txid};
 
 use bitcoind::bitcoincore_rpc::{jsonrpc::error::Error as JsonRpcError, Error as BitcoinRpcError};
@@ -17,7 +18,7 @@ use crate::{
             AckSwapDetails, FidelityProof, GetOffer, Hello, MakerToTakerMessage, Offer,
             ProtocolVersion, SwapDetails, TakerToMakerMessage, UnsupportedMessage,
         },
-        features::{check_bounds, check_pins, supported, unmet_at_hello},
+        features::{check_bounds, check_pins, supported, unmet_at_hello, unmet_by_session},
         legacy_messages::LegacyTakerMessage,
         taproot_messages::TaprootTakerMessage,
     },
@@ -107,6 +108,23 @@ pub enum MakerBehavior {
     CloseAtPrivateKeyHandover,
     /// Process a handover but drop its first response.
     DropHandoverResponse,
+    /// Drop the first handover response and keep the connection open, the
+    /// way a stalled Tor stream loses both the reply and the close.
+    StallHandoverResponse,
+    /// Act like a release before BIP324: serve every connection in plaintext
+    /// and list no BIP324 in Hello.
+    PlaintextOnly,
+    /// Sign the BIP324 session id with a key other than the offer's.
+    SignSessionWithForeignKey,
+    /// Ack SwapDetails naming a tweakable point other than the offer's.
+    AckWithForeignPoint,
+    /// Act like a maker whose BIP324 handshakes someone strips on the way:
+    /// serve every connection in plaintext but still list BIP324.
+    StripBip324,
+    /// Refuse the first swap-out authorization request of each swap with the
+    /// "ask again" reason, as a maker whose chain view moved would, and
+    /// record the swap in `lightning_handlers::ASKED_AGAIN`.
+    AskAgainOnFirstSwapOutAuth,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -454,11 +472,24 @@ pub trait Maker: Send + Sync {
         &self,
     ) -> Result<(bitcoin::secp256k1::SecretKey, PublicKey, ChainCode), MakerError>;
 
+    /// Sign a BIP324 session id with the tweakable key, without the wallet
+    /// lock, so a Hello is answered while the wallet is busy.
+    fn sign_session_id(
+        &self,
+        session_id: &bip324::SessionId,
+    ) -> bitcoin::secp256k1::ecdsa::Signature;
+
     /// Get the highest fidelity proof.
     fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError>;
 
     /// Get maker configuration values.
     fn get_config(&self) -> MakerConfig;
+
+    /// Feature requirements for Hello. The server can read these independently
+    /// of the wallet-backed offer configuration.
+    fn required_hello_features(&self) -> Vec<String> {
+        self.get_config().require_features
+    }
 
     /// Lightning submarine-swap terms, when a Lightning backend is
     /// configured and reachable. Deliberately kept off [`MakerConfig`]:
@@ -743,6 +774,44 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Record that a swap-out's claim was authorized at `chain.tip`, on the
+    /// record as currently stored. Only `authorized_height` changes, so state
+    /// another writer stored since the caller's read (a refund txid, say) is
+    /// kept.
+    ///
+    /// The caller judged the request on `chain`, but may have waited a long
+    /// time for the wallet lock since. Once the lock is held the tip and the
+    /// funding height are read again, and nothing is recorded unless they
+    /// still match `chain`.
+    ///
+    /// Returns `Authorized` if the swap now is, including when another
+    /// writer got there first; `Refused` if the stored swap is no longer a
+    /// funded swap-out or a refund has been recorded; `ChainMoved` if the
+    /// chain no longer matches `chain`.
+    #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(
+        &self,
+        _swap_id: &str,
+        _chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Record a swap-out refund: `swap`'s refund txid and bookkeeping, and
+    /// the payout script and funding height the refund was built with, but
+    /// only while the stored swap is still a funded swap-out. Everything else
+    /// is kept as currently stored, so an authorization another writer
+    /// recorded since the caller's read survives. Returns whether the refund
+    /// was stored.
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        _swap_id: &str,
+        _swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// How many Lightning swaps are currently in flight.
     #[cfg(feature = "lightning")]
     fn ln_swap_count(&self) -> usize {
@@ -786,6 +855,87 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Feerate (sat/vB) to build a Lightning HTLC spend at. The default is
+    /// the rate every spend used before spends were priced from the market.
+    #[cfg(feature = "lightning")]
+    fn htlc_spend_feerate(&self) -> f64 {
+        crate::lightning::swap::SPEND_FEE_RATE
+    }
+
+    /// Feerate (sat/vB) a replacement must add over the spend it replaces:
+    /// the backend's incremental relay fee, never below the relay floor.
+    #[cfg(feature = "lightning")]
+    fn htlc_replacement_increment(&self) -> f64 {
+        crate::utill::MIN_RELAY_FEE_RATE
+    }
+
+    /// The transaction spending `outpoint`, read from the node: what a
+    /// rebuild would replace. Asked only once the outpoint has no confirmed
+    /// spend. `None` when nothing pending spends it. On Electrum the answer
+    /// comes from a briefly cached script history, so a just-evicted spend
+    /// can still be named for a few seconds; the next pass corrects it.
+    #[cfg(feature = "lightning")]
+    fn htlc_pending_spend(
+        &self,
+        _outpoint: &bitcoin::OutPoint,
+        _script: &bitcoin::ScriptBuf,
+    ) -> Result<Option<Transaction>, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Fees of mempool transaction `txid` and everything spending from it,
+    /// what replacing `txid` has to pay above, and `txid`'s own fee, each
+    /// when the read gave it. `None` when `txid` is not in the mempool.
+    #[cfg(feature = "lightning")]
+    fn mempool_package_fee(
+        &self,
+        _txid: &bitcoin::Txid,
+    ) -> Result<Option<crate::lightning::swap::SpendFees>, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// A transaction a taker's refund spends from, to price the refund, read
+    /// only where a read cannot stall the watchdog.
+    #[cfg(feature = "lightning")]
+    fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
+        self.get_raw_transaction(txid).ok()
+    }
+
+    /// Holds `outpoint`, the output of a pending spend of ours, under `key`
+    /// while that spend is replaced, so no swap can claim it in between.
+    /// `false` when a swap already holds it: replacing the spend would
+    /// invalidate that swap's funding.
+    #[cfg(feature = "lightning")]
+    fn hold_for_replacement(
+        &self,
+        _key: &str,
+        _outpoint: &bitcoin::OutPoint,
+    ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Releases a hold taken by [`Maker::hold_for_replacement`]. `replaced`
+    /// are outputs whose transactions were replaced, held under `key` or by
+    /// a swap, which keeps its reservation: they leave the wallet in the same
+    /// step, so no swap reads them as free, and stay out across syncs while
+    /// a listing shows them unconfirmed.
+    #[cfg(feature = "lightning")]
+    fn release_replacement_hold(&self, _key: &str, _replaced: &[bitcoin::OutPoint]) {}
+
+    /// One wallet sync and save with no retry, to read a new spend's output
+    /// in without holding the wallet through a backend outage.
+    #[cfg(feature = "lightning")]
+    fn sync_wallet_once(&self) -> Result<(), MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Whether `outpoint` is unspent with the mempool included: for a
+    /// pending HTLC spend's output, that nothing builds on it yet.
+    #[cfg(feature = "lightning")]
+    fn is_output_unspent(&self, _outpoint: &bitcoin::OutPoint) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// Whether `outpoint` has a *confirmed* spend. A mempool-only spend
     /// reports false: it can still be evicted or reorged away, and dropping
     /// a swap's record on one would discard the only key that reaches the
@@ -796,6 +946,17 @@ pub trait Maker: Send + Sync {
         _outpoint: &bitcoin::OutPoint,
         _script: &bitcoin::ScriptBuf,
     ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Confirmations of the unspent output at `outpoint`, mempool included
+    /// (`0` while unconfirmed), or `None` when it is not unspent. Read from
+    /// the UTXO set, so it needs no transaction index.
+    #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        _outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
@@ -989,11 +1150,23 @@ pub struct MakerConfig {
     pub name: String,
 }
 
-/// Message handler
+/// Message handler for a connection with no BIP324 session, as a plaintext
+/// one has.
 pub fn handle_message<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
     message: TakerToMakerMessage,
+) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    handle_message_in_session(maker, state, message, None)
+}
+
+/// Message handler for a connection whose BIP324 session id, if any, is
+/// `session_id`. The Hello signs it and meets a required transport with it.
+pub(crate) fn handle_message_in_session<M: Maker>(
+    maker: &Arc<M>,
+    state: &mut ConnectionState,
+    message: TakerToMakerMessage,
+    session_id: Option<&SessionId>,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     state.touch();
 
@@ -1006,7 +1179,7 @@ pub fn handle_message<M: Maker>(
     );
 
     match message {
-        TakerToMakerMessage::Hello(hello) => handle_hello(maker, state, hello),
+        TakerToMakerMessage::Hello(hello) => handle_hello(maker, state, hello, session_id),
         TakerToMakerMessage::GetOffer(get_offer) => handle_get_offer(maker, state, get_offer),
         TakerToMakerMessage::SwapDetails(details) => handle_swap_details(maker, state, details),
 
@@ -1113,11 +1286,13 @@ pub fn handle_message<M: Maker>(
 }
 
 /// Handle the taker's Hello: it must list every unknown-family feature we
-/// require. Known ones are checked per flow when the swap is pinned.
+/// require, and the session must meet every transport we require. Known
+/// ones are checked per flow when the swap is pinned.
 fn handle_hello<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
     hello: Hello,
+    session_id: Option<&SessionId>,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     state.expect_phase(&[SwapPhase::AwaitingHello])?;
 
@@ -1128,8 +1303,16 @@ fn handle_hello<M: Maker>(
         })));
     }
 
-    let config = maker.get_config();
-    if let Err(missing) = unmet_at_hello(&config.require_features, &hello.features) {
+    let required = maker.required_hello_features();
+    let mut missing = unmet_at_hello(&required, &hello.features)
+        .err()
+        .unwrap_or_default();
+    missing.extend(
+        unmet_by_session(&required, session_id.is_some())
+            .err()
+            .unwrap_or_default(),
+    );
+    if !missing.is_empty() {
         log::info!(
             "[{}] Refusing a taker without required features {:?}",
             Maker::network_port(maker.as_ref()),
@@ -1141,10 +1324,44 @@ fn handle_hello<M: Maker>(
         })));
     }
 
+    // Sign the BIP324 session id with our tweakable key so the taker can bind
+    // this encrypted channel to the tweakable point our offer advertises. A
+    // plaintext connection, from a taker that predates BIP324, has none.
+    let session_id_sig = session_id.map(|session_id| maker.sign_session_id(session_id));
+    #[cfg(feature = "integration-test")]
+    let session_id_sig = match (maker.behavior(), session_id) {
+        (MakerBehavior::SignSessionWithForeignKey, Some(session_id)) => Some(
+            crate::bip324_stream::sign_session_id(session_id, &foreign_test_key()),
+        ),
+        _ => session_id_sig,
+    };
+
     state.phase = SwapPhase::AwaitingOfferRequest;
     Ok(Some(MakerToTakerMessage::Hello(Hello {
-        features: supported().into_iter().map(String::from).collect(),
+        features: hello_features(maker.as_ref()),
+        session_id_sig,
     })))
+}
+
+/// A key that is not the maker's, for behaviors that claim another identity.
+#[cfg(feature = "integration-test")]
+fn foreign_test_key() -> bitcoin::secp256k1::SecretKey {
+    bitcoin::secp256k1::SecretKey::from_slice(&[0x07; 32]).expect("valid secret key")
+}
+
+/// The names the maker's Hello lists.
+fn hello_features<M: Maker>(maker: &M) -> Vec<String> {
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == MakerBehavior::PlaintextOnly {
+        return supported()
+            .into_iter()
+            .filter(|name| *name != crate::protocol::features::BIP324)
+            .map(String::from)
+            .collect();
+    }
+    #[cfg(not(feature = "integration-test"))]
+    let _ = maker;
+    supported().into_iter().map(String::from).collect()
 }
 
 /// Handle GetOffer message.
@@ -1381,6 +1598,13 @@ fn handle_swap_details<M: Maker>(
         return Err(MakerError::General("Test: closing after ack response"));
     }
 
+    #[cfg(feature = "integration-test")]
+    let tweakable_point = if maker.behavior() == MakerBehavior::AckWithForeignPoint {
+        PublicKey::new(foreign_test_key().public_key(&bitcoin::secp256k1::Secp256k1::new()))
+    } else {
+        tweakable_point
+    };
+
     Ok(Some(MakerToTakerMessage::AckSwapDetails(
         AckSwapDetails::accept(tweakable_point, funding_splits),
     )))
@@ -1552,6 +1776,44 @@ mod tests {
             assert!(maker.get_connection_state("compat-pins").unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// A maker that requires BIP324 refuses a plaintext taker at its Hello,
+    /// whatever that Hello lists, and serves an encrypted one.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn a_required_transport_is_met_by_the_session() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(
+            dir.path(),
+            vec![crate::protocol::features::BIP324.to_string()],
+        );
+        let hello = || {
+            TakerToMakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+                session_id_sig: None,
+            })
+        };
+        let mut plaintext = ConnectionState::default();
+        let reply = handle_message(&maker, &mut plaintext, hello()).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Unsupported(refusal)) if refusal.reason.contains(crate::protocol::features::BIP324)),
+            "{:?}",
+            reply
+        );
+        assert_eq!(plaintext.phase, SwapPhase::AwaitingHello);
+
+        let mut encrypted = ConnectionState::default();
+        let session_id = crate::bip324_stream::loopback_session_id();
+        let reply =
+            handle_message_in_session(&maker, &mut encrypted, hello(), Some(&session_id)).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Hello(hello)) if hello.session_id_sig.is_some()),
+            "{:?}",
+            reply
+        );
+        assert_eq!(encrypted.phase, SwapPhase::AwaitingOfferRequest);
+        maker.watch_service.shutdown();
     }
 
     /// A second handler for a swap whose funding is running is refused; the
