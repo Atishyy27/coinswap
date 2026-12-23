@@ -1430,7 +1430,7 @@ impl Taker {
                 unrecognized_spend_at: None,
             },
         )?;
-        Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
+        Ok(SpendStep::Sent(Ok(tx.compute_txid())))
     }
 
     /// Rebroadcasts a recorded claim, first replacing it at a higher fee if
