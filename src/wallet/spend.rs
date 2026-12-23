@@ -33,9 +33,26 @@ pub enum Destination {
     },
 }
 
-/// What a spend pays: a public [`Destination`], or a crate-only exact spend.
+/// Where a spend's change goes.
+pub(crate) enum Change {
+    /// A new internal address of this type.
+    New(AddressType),
+    /// This address, so a spend retried until the backend takes it keeps one
+    /// change address instead of using up a new one each attempt.
+    To(Address),
+}
+
+/// What a spend pays: a public [`Destination`], with its change sent where
+/// the caller chooses, or a crate-only exact spend.
 pub(crate) enum SpendTarget {
-    Destination(Destination),
+    /// See [`Destination::Sweep`].
+    Sweep(Address),
+    /// See [`Destination::Multi`], with its change sent as `change` says.
+    Multi {
+        outputs: Vec<(Address, Amount)>,
+        op_return_data: Option<Box<[u8]>>,
+        change: Change,
+    },
     /// Spend exactly `spend` of the inputs: `outputs` are paid, the miner gets
     /// `spend` less the outputs, and the rest of the inputs returns as change.
     /// The fee must still meet the feerate on the tx's real size.
@@ -44,6 +61,23 @@ pub(crate) enum SpendTarget {
         spend: Amount,
         change_address_type: AddressType,
     },
+}
+
+impl From<Destination> for SpendTarget {
+    fn from(destination: Destination) -> Self {
+        match destination {
+            Destination::Sweep(address) => SpendTarget::Sweep(address),
+            Destination::Multi {
+                outputs,
+                op_return_data,
+                change_address_type,
+            } => SpendTarget::Multi {
+                outputs,
+                op_return_data,
+                change: Change::New(change_address_type),
+            },
+        }
+    }
 }
 
 impl Wallet {
@@ -156,7 +190,7 @@ impl Wallet {
         destination: Destination,
         feerate: f64,
     ) -> Result<Transaction, WalletError> {
-        self.spend_coins_to(coins, SpendTarget::Destination(destination), feerate)
+        self.spend_coins_to(coins, destination.into(), feerate)
     }
 
     /// [`Self::spend_coins`] to any [`SpendTarget`], including an exact spend.
@@ -278,7 +312,7 @@ impl Wallet {
 
         let exact_spend = matches!(target, SpendTarget::ExactSpend { .. });
         match target {
-            SpendTarget::Destination(Destination::Sweep(addr)) => {
+            SpendTarget::Sweep(addr) => {
                 // Send Max Amount case
                 let txout = TxOut {
                     script_pubkey: addr.script_pubkey(),
@@ -304,14 +338,13 @@ impl Wallet {
                     addr.script_pubkey().minimal_non_dust(),
                 )?;
             }
-            SpendTarget::Destination(Destination::Multi {
+            SpendTarget::Multi {
                 outputs,
                 op_return_data,
-                change_address_type,
-            }) => {
-                let mut total_output_value = Amount::ZERO;
+                change,
+            } => {
+                let total_output_value = output_total(outputs.iter().map(|(_, amount)| *amount))?;
                 for (address, amount) in outputs {
-                    total_output_value += amount;
                     let txout = TxOut {
                         script_pubkey: address.script_pubkey(),
                         value: amount,
@@ -332,10 +365,12 @@ impl Wallet {
                     };
                     tx.output.push(txout);
                 }
-                // Use specified change address type, default to P2WPKH
-                let change_type = change_address_type;
-                let internal_spk =
-                    self.get_next_internal_addresses(1, change_type)?[0].script_pubkey();
+                let internal_spk = match change {
+                    Change::New(address_type) => {
+                        self.get_next_internal_addresses(1, address_type)?[0].script_pubkey()
+                    }
+                    Change::To(address) => address.script_pubkey(),
+                };
                 let minimal_nondust = internal_spk.minimal_non_dust();
 
                 let mut tx_wchange = tx.clone();
@@ -364,13 +399,17 @@ impl Wallet {
                         } else {
                             return Err(WalletError::InsufficientFund {
                                 available: total_input_value.to_sat(),
-                                required: (total_output_value + fee_wchange).to_sat(),
+                                required: total_output_value
+                                    .to_sat()
+                                    .saturating_add(fee_wchange.to_sat()),
                             });
                         }
                     } else {
                         return Err(WalletError::InsufficientFund {
                             available: total_input_value.to_sat(),
-                            required: (total_output_value + fee_wchange).to_sat(),
+                            required: total_output_value
+                                .to_sat()
+                                .saturating_add(fee_wchange.to_sat()),
                         });
                     };
 
@@ -392,12 +431,8 @@ impl Wallet {
                 spend,
                 change_address_type,
             } => {
-                let mut total_output_value = Amount::ZERO;
+                let total_output_value = output_total(outputs.iter().map(|(_, amount)| *amount))?;
                 for (address, amount) in outputs {
-                    total_output_value =
-                        total_output_value.checked_add(amount).ok_or_else(|| {
-                            WalletError::General("output amount overflow".to_string())
-                        })?;
                     tx.output.push(TxOut {
                         script_pubkey: address.script_pubkey(),
                         value: amount,
@@ -530,12 +565,117 @@ fn check_exact_spend_fee(fee: Amount, tx_size: u64, feerate: f64) -> Result<(), 
     Ok(())
 }
 
+/// The sum of a spend's output amounts, refused when it overflows.
+fn output_total(amounts: impl IntoIterator<Item = Amount>) -> Result<Amount, WalletError> {
+    amounts.into_iter().try_fold(Amount::ZERO, |total, amount| {
+        total
+            .checked_add(amount)
+            .ok_or_else(|| WalletError::General("output amount overflow".to_string()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        wallet::{test_wallet, AnyBlockchain, BackendConfig, CoreRpcConfig},
+        watch_tower::watcher::tests::mock_core_rpc,
+    };
+    use bitcoin::{hashes::Hash, Network, Txid};
 
     const fn sats(n: u64) -> Amount {
         Amount::from_sat(n)
+    }
+
+    /// A wallet under `dir` whose backend answers the block height, all a
+    /// spend asks it before the outputs are summed.
+    fn wallet_with_a_tip(dir: &std::path::Path) -> Wallet {
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(serde_json::json!(105)),
+            _ => Err(serde_json::json!({"code": -1, "message": "unexpected call"})),
+        });
+        let mut wallet = test_wallet(&dir.join("wallet"));
+        wallet.blockchain = AnyBlockchain::from_config(&BackendConfig::CoreRpc(CoreRpcConfig {
+            url,
+            ..Default::default()
+        }))
+        .unwrap();
+        wallet
+    }
+
+    /// Two outputs of `u64::MAX / 2 + 1` sats sum to `u64::MAX + 1`: both a
+    /// Multi spend and an exact spend refuse it instead of panicking.
+    #[test]
+    fn a_spend_whose_outputs_overflow_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = wallet_with_a_tip(dir.path());
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let outputs = vec![(address.clone(), sats(u64::MAX / 2 + 1)); 2];
+
+        let multi = SpendTarget::Multi {
+            outputs: outputs.clone(),
+            op_return_data: None,
+            change: Change::To(address),
+        };
+        let result = wallet.spend_coins_to(&[], multi, 1.0);
+        assert!(matches!(result, Err(WalletError::General(e)) if e == "output amount overflow"));
+
+        let exact = SpendTarget::ExactSpend {
+            outputs,
+            spend: Amount::ZERO,
+            change_address_type: AddressType::P2WPKH,
+        };
+        let result = wallet.spend_coins_to(&[], exact, 1.0);
+        assert!(matches!(result, Err(WalletError::General(e)) if e == "output amount overflow"));
+    }
+
+    /// One output of `u64::MAX - 10` sats fits, but adding the change-path fee
+    /// (over 10 sats at 1 sat/vB) does not: the error reports `u64::MAX` as
+    /// required, with no inputs and with inputs 5 sats above the output.
+    #[test]
+    fn a_shortfall_whose_fee_overflows_reports_a_saturated_amount() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = wallet_with_a_tip(dir.path());
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let input = sats(u64::MAX - 5);
+        let coin = (
+            ListUnspentResultEntry {
+                txid: Txid::all_zeros(),
+                vout: 0,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: ScriptBuf::new(),
+                amount: input,
+                confirmations: 1,
+                spendable: true,
+                solvable: true,
+                descriptor: None,
+                safe: true,
+            },
+            UTXOSpendInfo::SeedCoin {
+                path: "m/0/0".into(),
+                input_value: input,
+                address_type: AddressType::P2WPKH,
+            },
+        );
+
+        // No inputs: the output alone exceeds them. With the coin: the inputs
+        // cover the output but not the fee. Each has its own error site.
+        for (coins, held) in [(vec![], 0), (vec![coin], u64::MAX - 5)] {
+            let target = SpendTarget::Multi {
+                outputs: vec![(address.clone(), sats(u64::MAX - 10))],
+                op_return_data: None,
+                change: Change::To(address.clone()),
+            };
+            let result = wallet.spend_coins_to(&coins, target, 1.0);
+            assert!(matches!(
+                result,
+                Err(WalletError::InsufficientFund { available, required })
+                    if available == held && required == u64::MAX
+            ));
+        }
     }
 
     #[test]
