@@ -74,7 +74,7 @@ impl Wallet {
     /// wallet, with totals over all of them. It only reads, and skips the
     /// deniability proofs. `None` means [`DEFAULT_LISTED_SWAPS`].
     pub fn swap_history(&self, limit: Option<usize>) -> SwapHistory {
-        history_of(&self.store.reports, limit)
+        history_of(&self.store.reports, limit, HistoryRange::default())
     }
 
     /// The text `list-swaps` prints: the history, or with `swap_id` the
@@ -85,6 +85,21 @@ impl Wallet {
         limit: Option<usize>,
     ) -> Result<String, WalletError> {
         list_json(&self.store.reports, swap_id, limit)
+    }
+
+    /// Swap history and totals for an inclusive start and exclusive end.
+    pub(crate) fn swap_list_json_in_range(
+        &self,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<String, WalletError> {
+        let range = HistoryRange::new(since, until)?;
+        Ok(serde_json::to_string_pretty(&history_of(
+            &self.store.reports,
+            limit,
+            range,
+        ))?)
     }
 
     /// Every report stored for `swap_id`, as JSON, or `None` if there is none.
@@ -104,26 +119,19 @@ impl Wallet {
         swap_id: Option<&str>,
         limit: Option<usize>,
     ) -> Result<String, WalletError> {
-        if !path.exists() {
-            return Err(WalletError::General(format!("no wallet file at {path:?}")));
-        }
-        if password.is_empty() {
-            return Err(WalletError::WrongPassword);
-        }
-        let loaded = WalletStore::read_without_upgrade(path, Some(password.to_string())).map_err(
-            |e| match e {
-                WalletError::Security(SecurityError::Decryption) => WalletError::WrongPassword,
-                e => e,
-            },
-        )?;
-        let Some((store, _)) = loaded else {
-            return Err(WalletError::General(
-                "this wallet file is from an older version and needs its one-time upgrade \
-                 first; run another command, such as get-balances, to upgrade it"
-                    .to_string(),
-            ));
-        };
+        let store = read_store_offline(path, password)?;
         list_json(&store.reports, swap_id, limit)
+    }
+
+    /// The taker's Lightning recovery records, read from a wallet file that
+    /// is not open, on the same terms as [`Self::swap_list_json_from_file`]:
+    /// no write, no lock, no backend, and so no recovery of any kind.
+    #[cfg(feature = "lightning-core")]
+    pub fn ln_pending_swaps_from_file(
+        path: &Path,
+        password: Zeroizing<String>,
+    ) -> Result<std::collections::HashMap<String, super::LnPendingSwap>, WalletError> {
+        Ok(read_store_offline(path, password)?.ln_pending_swaps)
     }
 
     /// The deniability proofs in the saved file, so a test sees only what
@@ -805,9 +813,31 @@ fn decode_kind<T: DeserializeOwned>(stored: &StoredReports, kind: &str) -> Vec<T
         .collect()
 }
 
+#[derive(Clone, Copy, Default)]
+struct HistoryRange {
+    since: Option<u64>,
+    until: Option<u64>,
+}
+
+impl HistoryRange {
+    fn new(since: Option<u64>, until: Option<u64>) -> Result<Self, WalletError> {
+        if matches!((since, until), (Some(start), Some(end)) if start >= end) {
+            return Err(WalletError::General(
+                "--since must be earlier than --until".into(),
+            ));
+        }
+        Ok(Self { since, until })
+    }
+
+    fn contains(self, timestamp: u64) -> bool {
+        self.since.is_none_or(|start| timestamp >= start)
+            && self.until.is_none_or(|end| timestamp < end)
+    }
+}
+
 /// The history over `stored`. Only the taker, maker and recovery reports are
 /// decoded; the deniability proofs, which are large, are not.
-fn history_of(stored: &StoredReports, limit: Option<usize>) -> SwapHistory {
+fn history_of(stored: &StoredReports, limit: Option<usize>, range: HistoryRange) -> SwapHistory {
     let reports = SwapReportFile {
         taker: decode_kind(stored, TAKER_REPORTS),
         maker: HashMap::from([(String::new(), decode_kind(stored, MAKER_REPORTS))]),
@@ -822,7 +852,12 @@ fn history_of(stored: &StoredReports, limit: Option<usize>) -> SwapHistory {
         .map(|kind| stored.get(*kind).map_or(0, Vec::len))
         .sum();
     let limit = limit.unwrap_or(DEFAULT_LISTED_SWAPS).min(MAX_LISTED_SWAPS);
-    SwapHistory::from_reports(&reports, stored_count.saturating_sub(readable), limit)
+    SwapHistory::from_reports(
+        &reports,
+        stored_count.saturating_sub(readable),
+        limit,
+        range,
+    )
 }
 
 /// The swap id written in a stored report, read without decoding the rest.
@@ -855,6 +890,35 @@ fn unreadable_for(stored: &StoredReports, swap_id: &str) -> usize {
 
 /// The reports of `swap_id` over `stored`, without proofs. Reports for the id
 /// that this build can't read are counted under `unreadable_reports`.
+/// Reads a wallet file without opening the wallet: it never writes, takes no
+/// lock and needs no backend. A file that still needs its one-time upgrade
+/// is refused, since reading it would rewrite it.
+fn read_store_offline(
+    path: &Path,
+    password: Zeroizing<String>,
+) -> Result<WalletStore, WalletError> {
+    if !path.exists() {
+        return Err(WalletError::General(format!("no wallet file at {path:?}")));
+    }
+    if password.is_empty() {
+        return Err(WalletError::WrongPassword);
+    }
+    let loaded = WalletStore::read_without_upgrade(path, Some(password.to_string())).map_err(
+        |e| match e {
+            WalletError::Security(SecurityError::Decryption) => WalletError::WrongPassword,
+            e => e,
+        },
+    )?;
+    let Some((store, _)) = loaded else {
+        return Err(WalletError::General(
+            "this wallet file is from an older version and needs its one-time upgrade \
+             first; run another command, such as get-balances, to upgrade it"
+                .to_string(),
+        ));
+    };
+    Ok(store)
+}
+
 fn detail_of(stored: &StoredReports, swap_id: &str) -> Option<serde_json::Value> {
     /// The reports that `matches`, as JSON rows without their deniability proof.
     fn rows<T: Serialize>(reports: Vec<T>, matches: impl Fn(&T) -> bool) -> Vec<serde_json::Value> {
@@ -914,7 +978,7 @@ fn list_json(
     limit: Option<usize>,
 ) -> Result<String, WalletError> {
     let json = match swap_id {
-        None => serde_json::to_string_pretty(&history_of(stored, limit)),
+        None => serde_json::to_string_pretty(&history_of(stored, limit, HistoryRange::default())),
         Some(id) => {
             let detail = detail_of(stored, id).ok_or_else(|| {
                 let unreadable = unreadable_for(stored, id);
@@ -961,7 +1025,7 @@ pub struct SwapSummary {
     pub fee_earned: Option<u64>,
 }
 
-/// Counts and fee sums over the whole history.
+/// Counts and fee sums over the requested history.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct SwapTotals {
     /// Swaps that completed.
@@ -974,7 +1038,7 @@ pub struct SwapTotals {
     pub fees_paid: u64,
     /// Service fees earned by this wallet as a maker, over completed swaps only.
     pub fees_earned: u64,
-    /// Stored reports this build can't read. They are kept, but not listed or counted.
+    /// Reports this build can't read, counted across the whole wallet.
     pub unreadable_reports: usize,
 }
 
@@ -991,15 +1055,24 @@ pub struct SwapHistory {
 }
 
 impl SwapHistory {
-    /// Builds the totals over every report, and the rows of the newest `limit`.
-    fn from_reports(reports: &SwapReportFile, unreadable_reports: usize, limit: usize) -> Self {
+    /// Builds totals over the range, then keeps the newest `limit` rows.
+    fn from_reports(
+        reports: &SwapReportFile,
+        unreadable_reports: usize,
+        limit: usize,
+        range: HistoryRange,
+    ) -> Self {
         let mut totals = SwapTotals {
             unreadable_reports,
             ..SwapTotals::default()
         };
         let mut swaps = Vec::new();
 
-        for report in &reports.taker {
+        for report in reports
+            .taker
+            .iter()
+            .filter(|report| range.contains(report.end_timestamp))
+        {
             totals.count(&report.status);
             // The fee of a swap that did not finish is not final.
             let fee_paid = (report.status == SwapStatus::Success).then_some(report.fee_paid);
@@ -1016,7 +1089,12 @@ impl SwapHistory {
                 fee_earned: None,
             });
         }
-        for report in reports.maker.values().flatten() {
+        for report in reports
+            .maker
+            .values()
+            .flatten()
+            .filter(|report| range.contains(report.end_timestamp))
+        {
             totals.count(&report.status);
             let fee_earned = (report.status == SwapStatus::Success).then_some(report.fee_earned);
             totals.fees_earned = totals.fees_earned.saturating_add(fee_earned.unwrap_or(0));
@@ -1043,6 +1121,9 @@ impl SwapHistory {
                     continue;
                 }
             };
+            if !range.contains(report.timestamp) {
+                continue;
+            }
             totals.count(&status);
             swaps.push(SwapSummary {
                 swap_id: report.swap_id.clone(),
@@ -1659,6 +1740,10 @@ mod tests {
         assert!(history.swaps.iter().all(|s| s.swap_id != "swap-future"));
         assert_eq!(history.totals.unreadable_reports, 1);
         assert_eq!(history.totals.recovered, 1);
+
+        let range = HistoryRange::new(Some(30), Some(50)).unwrap();
+        let filtered = history_of(&wallet.store.reports, None, range);
+        assert_eq!(filtered.totals.unreadable_reports, 1);
     }
 
     #[test]
@@ -1676,6 +1761,38 @@ mod tests {
 
         assert_eq!(wallet.swap_history(Some(0)).swaps.len(), 0);
         assert_eq!(wallet.swap_history(Some(1_000_000)).swaps.len(), 4);
+    }
+
+    #[test]
+    fn history_range_filters_rows_and_totals_before_limiting() {
+        let dir = tempdir().unwrap();
+        let wallet = wallet_with_history(&dir.path().join("wallet.cbor"));
+        let list = |since, until, limit| {
+            let json = wallet.swap_list_json_in_range(since, until, limit).unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+
+        let history = list(Some(30), Some(50), None);
+        assert_eq!(history["swaps"][0]["end_timestamp"], 40);
+        assert_eq!(history["swaps"][1]["end_timestamp"], 30);
+        assert_eq!(history["swaps"].as_array().unwrap().len(), 2);
+        assert_eq!(history["totals"]["fees_earned"], 500);
+        assert_eq!(history["totals"]["fees_paid"], 0);
+        assert_eq!(history["totals"]["succeeded"], 1);
+        assert_eq!(history["totals"]["recovered"], 1);
+        assert_eq!(history["totals"]["failed"], 0);
+
+        let totals_only = list(Some(30), Some(50), Some(0));
+        assert_eq!(totals_only["swaps"], serde_json::json!([]));
+        assert_eq!(totals_only["omitted"], 2);
+        assert_eq!(totals_only["totals"], history["totals"]);
+
+        assert_eq!(list(None, Some(30), None)["totals"]["fees_paid"], 1_000);
+        assert_eq!(list(Some(50), None, None)["totals"]["failed"], 1);
+        assert_eq!(list(Some(51), None, None)["swaps"], serde_json::json!([]));
+        assert!(wallet
+            .swap_list_json_in_range(Some(50), Some(50), None)
+            .is_err());
     }
 
     #[test]
@@ -1727,6 +1844,45 @@ mod tests {
         let missing = dir.path().join("nothing");
         let error = Wallet::swap_list_json_from_file(&missing, password(), None, None);
         assert!(error.unwrap_err().to_string().contains("no wallet file"));
+    }
+
+    #[test]
+    #[cfg(feature = "lightning-core")]
+    /// The Lightning recovery records read by path match the open wallet's,
+    /// and reading them writes nothing: `taker ln-swaps` relies on this to
+    /// list without starting a taker, whose startup recovery can broadcast.
+    fn lightning_records_from_a_file_change_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.cbor");
+        let mut wallet = wallet_with_history(&path);
+        wallet.store.ln_pending_swaps.insert(
+            "ln-swap".into(),
+            super::super::LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some([8; 32]),
+                redeemscript: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+                locktime: 144,
+                privkey: bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap(),
+                outpoint: None,
+                value: None,
+                auth_secret: Some([7; 32]),
+                claim: None,
+            },
+        );
+        wallet.save_to_disk().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let password = || Zeroizing::new("test-password".to_string());
+
+        assert_eq!(
+            Wallet::ln_pending_swaps_from_file(&path, password()).unwrap(),
+            wallet.store.ln_pending_swaps
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(matches!(
+            Wallet::ln_pending_swaps_from_file(&path, Zeroizing::new("wrong".to_string())),
+            Err(WalletError::WrongPassword)
+        ));
     }
 
     #[test]

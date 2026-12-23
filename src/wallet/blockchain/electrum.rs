@@ -576,6 +576,9 @@ pub struct Electrum {
     hd_paths: Mutex<HashMap<ScriptBuf, HdOrigin>>,
     /// Network derived from the server's reported genesis hash.
     network: bitcoin::Network,
+    // Unit tests can exercise rejection with ordinary on-chain values.
+    #[cfg(test)]
+    history_output_limit: bitcoin::Amount,
     /// Watchtower notification bookkeeping.
     notifier: Mutex<NotifierState>,
     /// Set by the owner on shutdown so a retry loop stuck in backoff aborts
@@ -913,6 +916,8 @@ impl Electrum {
             watched: Mutex::new(HashSet::new()),
             hd_paths: Mutex::new(HashMap::new()),
             network,
+            #[cfg(test)]
+            history_output_limit: bitcoin::Amount::MAX_MONEY,
             notifier: Mutex::new(NotifierState {
                 last_height,
                 last_hash: Some(last_hash),
@@ -1379,11 +1384,25 @@ fn checked_add_amount(
     total: bitcoin::Amount,
     v: bitcoin::Amount,
     what: &str,
+    limit: bitcoin::Amount,
 ) -> Result<bitcoin::Amount, WalletError> {
     total
         .checked_add(v)
-        .filter(|t| *t <= bitcoin::Amount::MAX_MONEY)
+        .filter(|t| *t <= limit)
         .ok_or_else(|| electrum_err(format!("electrum: {what} exceeds max money")))
+}
+
+/// Validate history output totals before computing signed amounts and fees.
+fn history_output_total(
+    values: impl IntoIterator<Item = bitcoin::Amount>,
+    limit: bitcoin::Amount,
+) -> Result<SignedAmount, WalletError> {
+    let total = values
+        .into_iter()
+        .try_fold(bitcoin::Amount::ZERO, |total, value| {
+            checked_add_amount(total, value, "output total", limit)
+        })?;
+    Ok(SignedAmount::from_sat(total.to_sat() as i64))
 }
 
 /// Confirmations for a mined height against a tip from the same server. A height
@@ -1473,6 +1492,11 @@ impl Blockchain for Electrum {
             Err(WalletError::Electrum(ref e)) if is_unknown_txid(e) => return Ok(None),
             Err(e) => return Err(e),
         };
+        // The height comes from cached script history, which is only dropped
+        // when a changed tip is noticed. Read the tip first, so history cached
+        // before a reorg cannot report a block that is no longer on the
+        // active chain, as the trait requires.
+        self.tip()?;
         self.mined_height(&tx)
     }
 
@@ -1908,6 +1932,10 @@ impl Blockchain for Electrum {
 
         let tip = self.get_block_count()?;
         let mut headers: HashMap<u64, Header> = HashMap::new();
+        #[cfg(not(test))]
+        let output_limit = bitcoin::Amount::MAX_MONEY;
+        #[cfg(test)]
+        let output_limit = self.history_output_limit;
         let mut out = Vec::new();
         for (txid, height) in page {
             let tx = self.transaction_get_validating(&txid)?;
@@ -1929,18 +1957,27 @@ impl Blockchain for Electrum {
                                 txid, input.previous_output
                             ))
                         })?;
-                    input_total = checked_add_amount(input_total, prev_out.value, "input total")?;
+                    input_total = checked_add_amount(
+                        input_total,
+                        prev_out.value,
+                        "input total",
+                        bitcoin::Amount::MAX_MONEY,
+                    )?;
                     if watched_set.contains(&prev_out.script_pubkey) {
-                        spent_by_us =
-                            checked_add_amount(spent_by_us, prev_out.value, "spent-by-us total")?;
+                        spent_by_us = checked_add_amount(
+                            spent_by_us,
+                            prev_out.value,
+                            "spent-by-us total",
+                            bitcoin::Amount::MAX_MONEY,
+                        )?;
                     }
                 }
             }
             let is_send = spent_by_us > bitcoin::Amount::ZERO;
-            let output_total: bitcoin::Amount = tx.output.iter().map(|o| o.value).sum();
-            let fee = (is_send && !is_coinbase).then(|| {
-                SignedAmount::from_sat(output_total.to_sat() as i64 - input_total.to_sat() as i64)
-            });
+            let output_total =
+                history_output_total(tx.output.iter().map(|output| output.value), output_limit)?;
+            let mut fee = (is_send && !is_coinbase)
+                .then(|| output_total - SignedAmount::from_sat(input_total.to_sat() as i64));
 
             // Drop just this entry, and before the header fetch below, so a
             // garbage height costs no further server query.
@@ -1973,12 +2010,18 @@ impl Blockchain for Electrum {
                 (None, None, None)
             };
 
+            // A wallet-funded payment to a local receive address is both a
+            // send and a receive. Internal change stays hidden.
+            let wallet_funded = is_send && spent_by_us == input_total;
             for (vout, txout) in tx.output.iter().enumerate() {
                 let ours = watched_set.contains(&txout.script_pubkey);
+                let self_recipient = wallet_funded
+                    && ours
+                    && self
+                        .hd_origin_for_script(&txout.script_pubkey)
+                        .is_some_and(|origin| origin.keychain_idx == 0);
                 let category = if ours {
-                    // Paying ourselves on a send is not a payment to us, and
-                    // Core leaves such outputs out of the history too.
-                    if is_send {
+                    if is_send && !self_recipient {
                         continue;
                     }
                     GetTransactionResultDetailCategory::Receive
@@ -1989,7 +2032,7 @@ impl Blockchain for Electrum {
                 };
                 let value = SignedAmount::from_sat(txout.value.to_sat() as i64);
                 let amount = if ours { value } else { -value };
-                out.push(ListTransactionResult {
+                let row = ListTransactionResult {
                     info: WalletTxInfo {
                         confirmations,
                         blockhash,
@@ -2010,12 +2053,20 @@ impl Blockchain for Electrum {
                         amount,
                         label: None,
                         vout: vout as u32,
-                        fee: if ours { None } else { fee },
+                        fee: if ours { None } else { fee.take() },
                         abandoned: None,
                     },
                     trusted: None,
                     comment: None,
-                });
+                };
+                if self_recipient {
+                    let mut sent = row.clone();
+                    sent.detail.category = GetTransactionResultDetailCategory::Send;
+                    sent.detail.amount = -value;
+                    sent.detail.fee = fee.take();
+                    out.push(sent);
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -2937,6 +2988,45 @@ pub(crate) mod tests {
     /// A transaction paying the test script, made distinct by `n`.
     fn deposit(n: u8) -> Transaction {
         spend_of(OutPoint::new(Txid::from_byte_array([n; 32]), 0))
+    }
+
+    /// A block reorged out must stop being reported at once, even while the
+    /// script history that named it is still cached: callers time refunds and
+    /// authorize claims against this height. Here the reorg replaces the tip
+    /// at the same height, well inside `SCRIPT_CACHE_TTL`.
+    #[test]
+    fn tx_block_height_drops_a_reorged_block_inside_the_cache_window() {
+        let tx = deposit(7);
+        let txid = tx.compute_txid();
+        let height = Arc::new(Mutex::new(Some(5)));
+        let server = {
+            let (height, hex) = (height.clone(), serialize_hex(&tx));
+            mock_electrum(move |method, _params| match method {
+                "blockchain.scripthash.get_history" => Ok(match *height.lock().unwrap() {
+                    Some(h) => json!([{ "tx_hash": txid, "height": h }]),
+                    None => json!([]),
+                }),
+                "blockchain.transaction.get" => Ok(json!(hex)),
+                method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+            })
+        };
+        server.set_tip(5, &block_header(1));
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 1,
+            ..Default::default()
+        })
+        .expect("connect to mock electrum");
+        assert_eq!(backend.tx_block_height(&txid).unwrap(), Some(5));
+
+        // Block 5 is replaced and the tx falls out of the chain.
+        server.set_tip(5, &block_header(2));
+        *height.lock().unwrap() = None;
+        assert_eq!(
+            backend.tx_block_height(&txid).unwrap(),
+            None,
+            "a height from the abandoned block was served from cache"
+        );
     }
 
     /// A transaction the server cannot serve leaves the spend unknown only if
@@ -4405,11 +4495,43 @@ pub(crate) mod tests {
         // A consensus-valid tx cannot carry this, but a chain of fabricated prev
         // outputs can, and `Amount`'s `Add` would panic on the fold.
         let half = Amount::MAX_MONEY / 2;
-        let total = checked_add_amount(half, half, "input total").expect("half + half fits");
-        let msg = checked_add_amount(total, half, "input total")
+        let total = checked_add_amount(half, half, "input total", Amount::MAX_MONEY)
+            .expect("half + half fits");
+        let msg = checked_add_amount(total, half, "input total", Amount::MAX_MONEY)
             .unwrap_err()
             .to_string();
         assert!(msg.contains("exceeds max money"), "got: {}", msg);
+    }
+
+    #[test]
+    fn history_output_total_enforces_max_money() {
+        let half = Amount::MAX_MONEY / 2;
+        let total = history_output_total([half, half], Amount::MAX_MONEY).unwrap();
+        assert_eq!(total.to_sat(), Amount::MAX_MONEY.to_sat() as i64);
+
+        let error =
+            history_output_total([half, half, Amount::ONE_SAT], Amount::MAX_MONEY).unwrap_err();
+        assert!(error.to_string().contains("output total exceeds max money"));
+    }
+
+    #[test]
+    fn history_rejects_an_output_total_above_its_limit() {
+        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let tx = &genesis.txdata[0];
+        let output = &tx.output[0];
+        let mut backend = backend_over(&[(tx.clone(), 0)], &[]);
+        backend.watch_script(&output.script_pubkey, None);
+        backend.history_output_limit = output.value;
+
+        let rows = backend.list_transactions(None, None, None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail.amount, output.value.to_signed().unwrap());
+
+        backend.history_output_limit = output.value - Amount::ONE_SAT;
+        let error = backend
+            .list_transactions(None, None, None, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("output total exceeds max money"));
     }
 
     #[test]
