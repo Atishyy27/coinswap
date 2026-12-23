@@ -1016,7 +1016,6 @@ impl MakerServer {
             &self.config.tor_auth_password,
             tor_key_bytes,
         )?;
-        let _ = self.tor_address.set(hostname.clone());
         Ok(hostname)
     }
 
