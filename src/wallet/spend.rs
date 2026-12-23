@@ -343,8 +343,9 @@ impl Wallet {
                 op_return_data,
                 change,
             } => {
-                let total_output_value = output_total(outputs.iter().map(|(_, amount)| *amount))?;
+                let mut total_output_value = Amount::ZERO;
                 for (address, amount) in outputs {
+                    total_output_value += amount;
                     let txout = TxOut {
                         script_pubkey: address.script_pubkey(),
                         value: amount,
@@ -399,17 +400,13 @@ impl Wallet {
                         } else {
                             return Err(WalletError::InsufficientFund {
                                 available: total_input_value.to_sat(),
-                                required: total_output_value
-                                    .to_sat()
-                                    .saturating_add(fee_wchange.to_sat()),
+                                required: (total_output_value + fee_wchange).to_sat(),
                             });
                         }
                     } else {
                         return Err(WalletError::InsufficientFund {
                             available: total_input_value.to_sat(),
-                            required: total_output_value
-                                .to_sat()
-                                .saturating_add(fee_wchange.to_sat()),
+                            required: (total_output_value + fee_wchange).to_sat(),
                         });
                     };
 
