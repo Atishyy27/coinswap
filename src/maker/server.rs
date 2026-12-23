@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
         atomic::Ordering::{self, Relaxed},
@@ -17,15 +17,14 @@ use bitcoin::OutPoint;
 #[cfg(not(feature = "integration-test"))]
 use crate::maker::rpc::server::MakerRpc;
 use crate::{
+    bip324_stream::{Bip324Error, PeerStream, PlaintextStream},
+    error::NetError,
     lock_debug,
     maker::nostr::broadcast_bond_on_nostr,
     protocol::common_messages::{
         message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
     },
-    utill::{
-        now_secs, HEART_BEAT_INTERVAL, MAX_RPC_MESSAGE_SIZE, MIN_RELAY_FEE_RATE,
-        UNBROADCAST_DISCARD_GRACE,
-    },
+    utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
     wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
@@ -34,7 +33,8 @@ use super::{
     api::MakerServer,
     error::MakerError,
     handlers::{
-        emit_maker_success_report, handle_message, ConnectionState, Maker, MAX_CONCURRENT_SWAPS,
+        emit_maker_success_report, handle_message_in_session, ConnectionState, Maker,
+        MAX_CONCURRENT_SWAPS,
     },
 };
 
@@ -58,8 +58,14 @@ const _: () = assert!(
 /// Tor has already established the TCP stream, so protocol identification
 /// should finish well inside this deadline.
 pub(crate) const PENDING_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
-/// Maximum time to finish a frame after its first byte arrives.
-const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Second handles on the connections that
+/// [`MakerBehavior::StallHandoverResponse`](super::handlers::MakerBehavior::StallHandoverResponse)
+/// stalls. They keep each socket open after its connection ends, and the
+/// pool's shutdown never sees them, so the taker gets no close.
+#[cfg(feature = "integration-test")]
+static STALLED_STREAMS: Mutex<Vec<TcpStream>> = Mutex::new(Vec::new());
+
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(feature = "integration-test"))]
 const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -369,6 +375,23 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     };
     let listener = listener.filter(|_| maker_address.is_some());
 
+    // Spawn RPC server thread for maker-cli operations. Before the bond and
+    // liquidity waits, which have no deadline: maker-cli, `stop` included, must
+    // reach the maker during them. After the bounded Tor step, so a
+    // `show-tor-address` cannot race it for the onion service. The bond setup
+    // flag is set first, so no spend gets in before the bond setup starts.
+    maker.setting_up.store(maker_address.is_some(), Relaxed);
+    let maker_rpc = Arc::clone(&maker);
+    let rpc_handle = thread::Builder::new()
+        .name("rpc-server".to_string())
+        .spawn(move || {
+            if let Err(e) = crate::maker::rpc::server::start_rpc_server(maker_rpc) {
+                log::error!("RPC server error: {:?}", e);
+            }
+        })
+        .map_err(MakerError::IO)?;
+    maker.thread_pool.add_thread(rpc_handle)?;
+
     // Only after recovery has started: the bond wait has no deadline, and
     // contracts left from a previous run must not wait on it.
     if let Some(maker_address) = maker_address.as_ref() {
@@ -377,6 +400,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
             maker.config.network_port
         );
         maker.setup_fidelity_bond(maker_address)?;
+        maker.setting_up.store(false, Relaxed);
         spawn_nostr_broadcast_thread(&maker)?;
         log::info!("[{}] Checking swap liquidity...", maker.config.network_port);
         maker.check_swap_liquidity()?;
@@ -405,18 +429,6 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
             maker.config.network_port
         );
     }
-
-    // Spawn RPC server thread for maker-cli operations
-    let maker_rpc = Arc::clone(&maker);
-    let rpc_handle = thread::Builder::new()
-        .name("rpc-server".to_string())
-        .spawn(move || {
-            if let Err(e) = crate::maker::rpc::server::start_rpc_server(maker_rpc) {
-                log::error!("RPC server error: {:?}", e);
-            }
-        })
-        .map_err(MakerError::IO)?;
-    maker.thread_pool.add_thread(rpc_handle)?;
 
     // Spawn idle state checker thread for recovery
     let maker_clone = Arc::clone(&maker);
@@ -666,6 +678,23 @@ fn handle_connection(
         maker.config.network_port
     );
 
+    // Choosing the framing and any handshake count against the admission
+    // deadline like any other read.
+    let socket = stream.as_ref().try_clone().map_err(MakerError::IO)?;
+    #[cfg(feature = "integration-test")]
+    let plaintext_only = matches!(
+        maker.behavior,
+        super::handlers::MakerBehavior::PlaintextOnly | super::handlers::MakerBehavior::StripBip324
+    );
+    #[cfg(not(feature = "integration-test"))]
+    let plaintext_only = false;
+    let mut peer = if plaintext_only {
+        PeerStream::Plaintext(PlaintextStream::new(socket)?)
+    } else {
+        PeerStream::accept(socket, maker.network(), pending_deadline)?
+    };
+    let session_id = peer.session_id().copied();
+
     loop {
         // Check for shutdown
         if maker.is_shutdown() {
@@ -681,13 +710,17 @@ fn handle_connection(
             break;
         }
 
-        let frame = match read_message(&stream, permit.pending.then_some(pending_deadline)) {
+        let frame = match peer.read_frame(permit.pending.then_some(pending_deadline)) {
             Ok(frame) => frame,
+            Err(NetError::Bip324Error(Bip324Error::ConnectionClosed)) => {
+                log::debug!("[{}] Client disconnected", maker.config.network_port);
+                break;
+            }
             Err(e) => {
                 // A read timeout is only a wakeup: keepalives arrive on separate
                 // connections and refresh the shared swap activity. Break only
                 // when the swap has gone quiet everywhere, not just this socket.
-                if matches!(&e, MakerError::IO(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+                if matches!(&e, NetError::IO(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
                     && !swap_is_quiet(&maker, &state)
                 {
                     continue;
@@ -717,7 +750,7 @@ fn handle_connection(
                         what,
                         reason: "cannot decode".to_string(),
                     });
-                    let _ = send_message(&stream, &refusal);
+                    let _ = peer.send_message(&refusal);
                 }
                 break;
             }
@@ -783,7 +816,7 @@ fn handle_connection(
         let response = if let Some(response) = cached_response {
             Some(response)
         } else {
-            match handle_message(&maker, &mut state, message) {
+            match handle_message_in_session(&maker, &mut state, message, session_id.as_ref()) {
                 Ok(resp) => resp,
                 Err(e) => {
                     log::error!("[{}] Handler error: {:?}", maker.config.network_port, e);
@@ -811,8 +844,11 @@ fn handle_connection(
         state.touch();
 
         #[cfg(feature = "integration-test")]
-        let send_response = maker.behavior != super::handlers::MakerBehavior::DropHandoverResponse
-            || state.phase != super::handlers::SwapPhase::Completed;
+        let send_response = !matches!(
+            maker.behavior,
+            super::handlers::MakerBehavior::DropHandoverResponse
+                | super::handlers::MakerBehavior::StallHandoverResponse
+        ) || state.phase != super::handlers::SwapPhase::Completed;
         #[cfg(not(feature = "integration-test"))]
         let send_response = true;
         if !send_response {
@@ -820,6 +856,14 @@ fn handle_connection(
                 "[{}] Test behavior: dropping completed handover response",
                 maker.config.network_port
             );
+            #[cfg(feature = "integration-test")]
+            if maker.behavior == super::handlers::MakerBehavior::StallHandoverResponse {
+                if let Ok(held) = stream.try_clone() {
+                    lock_debug!(STALLED_STREAMS.lock())
+                        .map_err(|_| MakerError::MutexPossion)?
+                        .push(held);
+                }
+            }
         }
         // We close after a refusal, so the taker never has to count them.
         let refused = matches!(response, Some(MakerToTakerMessage::Unsupported(_)));
@@ -830,7 +874,7 @@ fn handle_connection(
                 response
             );
 
-            if let Err(e) = send_message(&stream, &response) {
+            if let Err(e) = peer.send_message(&response) {
                 log::error!(
                     "[{}] Failed to send response: {:?}",
                     maker.config.network_port,
@@ -1164,7 +1208,7 @@ fn refresh_fidelity_conf_heights(maker: &Arc<MakerServer>) -> Result<(), MakerEr
 const MIN_WITNESS_ITEM_FOR_HASHLOCK: usize = 2;
 
 /// Preimage length in bytes.
-const PREIMAGE_LEN: usize = 32;
+const PREIMAGE_LEN: usize = crate::protocol::contract2::PREIMAGE_LEN;
 
 /// The spend the watcher holds for `outpoint`. An answer the watcher could
 /// not give is an error, never "unspent", and so is a watch it does not
@@ -1272,17 +1316,16 @@ fn check_for_preimage(
                     .map(|h| h == hash)
                     .unwrap_or(false)
             } else {
-                // Taproot: uses OP_SHA256 with 32-byte hash
-                // Script format: OP_SHA256 OP_PUSHBYTES_32 <32-byte hash> OP_EQUALVERIFY ...
+                // Taproot: uses OP_SHA256 with 32-byte hash. Stored swaps may
+                // still carry the unsized leaf of earlier releases.
                 let sha256_hash: [u8; 32] =
                     bitcoin::hashes::sha256::Hash::hash(preimage).to_byte_array();
                 incoming
                     .hashlock_script()
-                    .map(|script| {
-                        let bytes = script.as_bytes();
-                        bytes.len() >= 34 && bytes[2..34] == sha256_hash
+                    .and_then(|script| {
+                        crate::protocol::contract2::parse_stored_hashlock_script(script).ok()
                     })
-                    .unwrap_or(false)
+                    .is_some_and(|(hash, _)| hash == sha256_hash)
             };
 
             if matches {
@@ -2060,90 +2103,6 @@ fn recover_from_swap(
     Ok(())
 }
 
-/// Read one message frame, enforcing one absolute deadline until the connection
-/// proves that it belongs to an admitted swap.
-fn read_message(
-    stream: &TcpStream,
-    pending_deadline: Option<Instant>,
-) -> Result<Vec<u8>, MakerError> {
-    let mut len_buf = [0u8; 4];
-    read_exact_until(stream, &mut len_buf[..1], pending_deadline)?;
-    let assembly_deadline = Instant::now() + MESSAGE_ASSEMBLY_TIMEOUT;
-    let deadline =
-        Some(pending_deadline.map_or(assembly_deadline, |pending| pending.min(assembly_deadline)));
-    read_exact_until(stream, &mut len_buf[1..], deadline)?;
-
-    let len = u32::from_be_bytes(len_buf) as usize;
-
-    if len > MAX_RPC_MESSAGE_SIZE {
-        return Err(MakerError::General("Message too large"));
-    }
-
-    let mut buf = vec![0u8; len];
-    read_exact_until(stream, &mut buf, deadline)?;
-    Ok(buf)
-}
-
-fn read_exact_until(
-    stream: &TcpStream,
-    mut buf: &mut [u8],
-    deadline: Option<Instant>,
-) -> Result<(), MakerError> {
-    while !buf.is_empty() {
-        let timeout = deadline
-            .map(|deadline| {
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or(MakerError::General("Message read deadline expired"))
-            })
-            .transpose()?
-            .unwrap_or(CONNECTION_READ_TIMEOUT)
-            .max(Duration::from_millis(1));
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(MakerError::IO)?;
-
-        let mut stream_ref = stream;
-        match stream_ref.read(buf) {
-            Ok(0) => {
-                return Err(MakerError::IO(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "peer closed during protocol message",
-                )));
-            }
-            Ok(read) => buf = &mut buf[read..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e)
-                if deadline.is_some()
-                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                return Err(MakerError::General("Message read deadline expired"));
-            }
-            Err(e) => return Err(MakerError::IO(e)),
-        }
-    }
-    Ok(())
-}
-
-/// Send a message to a stream.
-fn send_message(stream: &TcpStream, message: &MakerToTakerMessage) -> Result<(), MakerError> {
-    let buf = serde_cbor::to_vec(message)
-        .map_err(|_| MakerError::General("Failed to serialize message"))?;
-
-    let len = buf.len() as u32;
-    use std::io::Write;
-
-    let mut stream_ref = stream;
-    stream_ref
-        .write_all(&len.to_be_bytes())
-        .map_err(MakerError::IO)?;
-
-    stream_ref.write_all(&buf).map_err(MakerError::IO)?;
-    stream_ref.flush().map_err(MakerError::IO)?;
-
-    Ok(())
-}
-
 /// Binds `port`, or the first free port above it in steps of 2.
 ///
 /// `port` itself is always tried. The search above it stops below 62000.
@@ -2179,18 +2138,18 @@ pub fn bind_port_retry(port: u16) -> Result<(TcpListener, u16), MakerError> {
 mod tests {
     use super::*;
     use crate::{
+        bip324_stream::Bip324Stream,
         maker::api::tests::compat_test_maker,
-        protocol::common_messages::{Hello, PrivateKeyHandover},
+        protocol::{
+            common_messages::{Hello, PrivateKeyHandover},
+            features::BIP324,
+        },
         watch_tower::service::answering,
     };
-    use bitcoin::{hashes::Hash, Txid};
+    use bitcoin::{hashes::Hash, Network, Txid};
     use serde::{Deserialize, Serialize};
     use serde_cbor::{value::to_value, Value};
-    use std::{
-        collections::BTreeMap,
-        io::{Read, Write},
-        net::Shutdown,
-    };
+    use std::{collections::BTreeMap, net::Shutdown};
 
     // The handshake variants and fields from v0.2.3 stay independent of
     // the new enums so removing the deliberate refusal breaks this test.
@@ -2211,50 +2170,92 @@ mod tests {
         },
     }
 
+    /// How a test taker frames its connection.
+    #[derive(Clone, Copy)]
+    enum Wire {
+        /// A release before BIP324.
+        Plaintext,
+        Bip324,
+    }
+
+    /// Sends `frames` to a maker connection over BIP324, the way a current
+    /// taker does, and collects every reply until the maker closes.
     fn compat_connection_replies(
         maker: &Arc<MakerServer>,
         frames: &[Vec<u8>],
         close_input: bool,
     ) -> Vec<MakerToTakerMessage> {
+        connection_replies(maker, frames, close_input, Wire::Bip324)
+    }
+
+    /// Sends `frames` to a maker connection over `wire` and collects every
+    /// reply until the maker closes.
+    fn connection_replies(
+        maker: &Arc<MakerServer>,
+        frames: &[Vec<u8>],
+        close_input: bool,
+        wire: Wire,
+    ) -> Vec<MakerToTakerMessage> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let (server, _) = listener.accept().unwrap();
+        let network = maker.network();
         let maker = maker.clone();
         let permit = ConnectionLimiter::new().try_acquire().unwrap();
         let handler = thread::spawn(move || handle_connection(maker, Arc::new(server), permit));
+        let mut client = match wire {
+            Wire::Plaintext => {
+                PeerStream::Plaintext(PlaintextStream::new(socket.try_clone().unwrap()).unwrap())
+            }
+            Wire::Bip324 => Bip324Stream::new(
+                socket.try_clone().unwrap(),
+                network,
+                bip324::Role::Initiator,
+                None,
+            )
+            .unwrap()
+            .into(),
+        };
         for frame in frames {
-            client
-                .write_all(&(frame.len() as u32).to_be_bytes())
-                .unwrap();
-            client.write_all(frame).unwrap();
+            client.send_frame(frame).unwrap();
         }
         if close_input {
-            client.shutdown(Shutdown::Write).unwrap();
+            socket.shutdown(Shutdown::Write).unwrap();
         }
         let mut replies = Vec::new();
         loop {
-            let mut prefix = [0; 4];
-            match client.read_exact(&mut prefix) {
-                Ok(()) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    break
-                }
-                Err(e) => panic!("maker did not close after the frames: {}", e),
+            match client.read_frame(None) {
+                Ok(body) => replies.push(serde_cbor::from_slice(&body).unwrap()),
+                Err(NetError::Bip324Error(Bip324Error::ConnectionClosed)) => break,
+                Err(NetError::IO(e)) if e.kind() == ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("maker did not close after the frames: {:?}", e),
             }
-            let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
-            client.read_exact(&mut body).unwrap();
-            replies.push(serde_cbor::from_slice(&body).unwrap());
         }
         handler.join().unwrap().unwrap();
         replies
+    }
+
+    /// One port serves both: a taker from before BIP324 gets a plaintext Hello
+    /// with no session signature, and a current taker gets one over BIP324
+    /// that is signed by the offer's tweakable key. Both list BIP324, so a
+    /// current taker that somehow ended up on plaintext refuses it.
+    #[test]
+    fn maker_serves_plaintext_and_bip324_takers_on_one_port() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), vec![]);
+        let hello = serde_cbor::to_vec(&TakerToMakerMessage::Hello(Hello::default())).unwrap();
+        for wire in [Wire::Plaintext, Wire::Bip324] {
+            let replies = connection_replies(&maker, std::slice::from_ref(&hello), true, wire);
+            let [MakerToTakerMessage::Hello(reply)] = replies.as_slice() else {
+                panic!("expected one Hello: {:?}", replies)
+            };
+            assert!(reply.features.iter().any(|f| f == BIP324));
+            assert_eq!(reply.session_id_sig.is_some(), matches!(wire, Wire::Bip324));
+        }
+        maker.watch_service.shutdown();
     }
 
     #[test]
@@ -2262,7 +2263,7 @@ mod tests {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), vec![]);
         let old_hello = serde_cbor::to_vec(&CompatV023TakerMessage::TakerHello(())).unwrap();
-        let replies = compat_connection_replies(&maker, &[old_hello], false);
+        let replies = connection_replies(&maker, &[old_hello], false, Wire::Plaintext);
         let [refusal] = replies.as_slice() else {
             panic!("expected one refusal: {:?}", replies)
         };
@@ -2285,12 +2286,43 @@ mod tests {
             what: "Hello".into(),
             reason: "unsupported".into(),
         };
-        assert!(compat_connection_replies(
+        assert!(connection_replies(
             &maker,
             &[serde_cbor::to_vec(&old_refusal).unwrap()],
             false,
+            Wire::Plaintext,
         )
         .is_empty());
+        maker.watch_service.shutdown();
+    }
+
+    #[test]
+    fn maker_hello_checks_features_while_wallet_is_write_locked() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let required = "future-v1".to_string();
+        let maker = compat_test_maker(dir.path(), vec![required.clone()]);
+        let wallet = maker.wallet.write().unwrap();
+        for (features, accepted) in [(vec![], false), (vec![required], true)] {
+            let frame = serde_cbor::to_vec(&TakerToMakerMessage::Hello(Hello {
+                features,
+                ..Default::default()
+            }))
+            .unwrap();
+            let replies = compat_connection_replies(&maker, &[frame], true);
+            if accepted {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [MakerToTakerMessage::Hello(_)]
+                ));
+            } else {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [MakerToTakerMessage::Unsupported(refusal)]
+                        if refusal.reason.contains("future-v1")
+                ));
+            }
+        }
+        drop(wallet);
         maker.watch_service.shutdown();
     }
 
@@ -2379,6 +2411,7 @@ mod tests {
         ] {
             let hello = TakerToMakerMessage::Hello(Hello {
                 features: features.into_iter().map(String::from).collect(),
+                ..Default::default()
             });
             let replies =
                 compat_connection_replies(&maker, &[serde_cbor::to_vec(&hello).unwrap()], accepted);
@@ -2674,13 +2707,21 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let reader = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            read_message(&stream, Some(Instant::now() + Duration::from_millis(50)))
+            let mut stream =
+                Bip324Stream::new(stream, Network::Regtest, bip324::Role::Responder, None).unwrap();
+            stream.read_frame(Some(Instant::now() + Duration::from_millis(50)))
         });
 
-        let mut client = TcpStream::connect(address).unwrap();
-        client.write_all(&[0]).unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let mut client =
+            Bip324Stream::new(client, Network::Regtest, bip324::Role::Initiator, None).unwrap();
+        // Start a packet, then stall: only its first length byte is sent.
+        client.send_partial_for_test(1);
         thread::sleep(Duration::from_millis(150));
 
-        assert!(reader.join().unwrap().is_err());
+        assert!(matches!(
+            reader.join().unwrap(),
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
     }
 }
