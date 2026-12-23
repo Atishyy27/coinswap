@@ -71,6 +71,7 @@ fn swap_in_request(amount: Amount, preimage: Preimage) -> LightningTakerMessage 
                 amount_msat: Some(amount.to_sat() * 1000),
                 description: "swap-in".to_string(),
                 expiry_secs: 3600,
+                min_final_cltv_expiry_delta: None,
             },
         )
         .unwrap();
