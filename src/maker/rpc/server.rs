@@ -204,7 +204,7 @@ fn handle_request<M: MakerRpc>(
 ) -> Result<(), MakerError> {
     let deadline = Instant::now() + RPC_IO_TIMEOUT;
     let mut reader = PlaintextStream::new(socket.try_clone()?)?;
-    let msg_bytes = reader.read_frame_capped(Some(deadline), MAX_RPC_REQUEST_SIZE)?;
+    let msg_bytes = reader.read_frame_capped(Some(deadline - RPC_IO_TIMEOUT * 3 / 4), MAX_RPC_REQUEST_SIZE)?;
     let envelope = match serde_cbor::from_slice::<RawRpcRequest>(&msg_bytes) {
         Ok(envelope) if cookie_matches(&envelope.token, rpc_cookie) => envelope,
         _ => {
