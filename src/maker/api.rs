@@ -1451,7 +1451,7 @@ impl MakerServer {
             });
             let mut unconfirmed = Vec::new();
             for (index, txid, lock_height) in pending {
-                if tip >= u64::from(lock_height) {
+                if tip == u64::MAX && lock_height == 0 {
                     log::warn!(
                         "[{}] Fidelity bond {} expired before it confirmed, not waiting for it",
                         self.config.network_port,
